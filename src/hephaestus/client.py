@@ -34,9 +34,16 @@ class Client:
         text: str,
         params: Optional[Dict[str, Any]] = None,
         priority: int = 0,
+        no_cache: bool = False,
     ) -> int:
-        """Queue a job and return its id straight away."""
-        return jobs.submit(self._conn, self.program, task, text, params, priority)
+        """Queue a job and return its id straight away.
+
+        no_cache=True keeps this job's result out of the cache, and never
+        serves it from the cache. Use it for sensitive content.
+        """
+        return jobs.submit(
+            self._conn, self.program, task, text, params, priority, no_cache
+        )
 
     def get(self, job_id: int) -> Optional[Job]:
         """The job as it is right now, or None if there is no such job."""

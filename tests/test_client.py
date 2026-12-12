@@ -67,3 +67,19 @@ def test_the_client_uses_the_environment_database(monkeypatch, tmp_path):
     with Client("sernet") as client:
         client.submit("echo", "hi")
     assert target.exists()
+
+
+def test_submit_can_ask_for_no_cache(db_path):
+    with Client("sernet", db_path) as client:
+        job_id = client.submit("echo", "hi", no_cache=True)
+        assert client.get(job_id).no_cache is True
+
+
+def test_a_repeated_job_is_served_from_the_cache(db_path):
+    with Client("sernet", db_path) as client:
+        first = client.submit("count_words", "one two")
+        second = client.submit("count_words", "one two")
+        worker.run(db_path, stop_when_idle=True)
+        assert client.get(first).cache_hit is False
+        assert client.get(second).cache_hit is True
+        assert client.get(second).result == {"words": 2, "chars": 7}

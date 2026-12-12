@@ -1,6 +1,28 @@
+import sqlite3
+
 import pytest
 
-from hephaestus import jobs
+from hephaestus import cache, jobs
+
+# The jobs table exactly as step 1 created it (schema version 1).
+V1_JOBS_TABLE = """
+CREATE TABLE jobs (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    program     TEXT    NOT NULL,
+    task        TEXT    NOT NULL,
+    input       TEXT    NOT NULL,
+    params      TEXT    NOT NULL DEFAULT '{}',
+    priority    INTEGER NOT NULL DEFAULT 0,
+    status      TEXT    NOT NULL DEFAULT 'queued',
+    attempts    INTEGER NOT NULL DEFAULT 0,
+    claim_seq   INTEGER,
+    result      TEXT,
+    error       TEXT,
+    created_at  REAL    NOT NULL,
+    started_at  REAL,
+    finished_at REAL
+);
+"""
 
 
 def test_submit_and_get_roundtrip(conn):
@@ -190,3 +212,49 @@ def test_default_path_is_in_the_home_folder(monkeypatch):
     monkeypatch.delenv("HEPHAESTUS_DB", raising=False)
     assert jobs.default_db_path().name == "hephaestus.db"
     assert jobs.default_db_path().parent.name == ".hephaestus"
+
+
+def test_no_cache_flag_is_stored(conn):
+    normal = jobs.submit(conn, "sernet", "echo", "x")
+    private = jobs.submit(conn, "sernet", "echo", "x", no_cache=True)
+    assert jobs.get(conn, normal).no_cache is False
+    assert jobs.get(conn, private).no_cache is True
+
+
+def test_finish_can_record_a_cache_hit(conn):
+    job_id = jobs.submit(conn, "sernet", "echo", "x")
+    jobs.claim_next(conn)
+    jobs.finish(conn, job_id, "ok", cache_hit=True)
+    assert jobs.get(conn, job_id).cache_hit is True
+
+
+def test_a_normal_finish_is_not_a_cache_hit(conn):
+    job_id = jobs.submit(conn, "sernet", "echo", "x")
+    jobs.claim_next(conn)
+    jobs.finish(conn, job_id, "ok")
+    assert jobs.get(conn, job_id).cache_hit is False
+
+
+def test_a_step_1_database_is_migrated_and_keeps_its_jobs(db_path):
+    raw = sqlite3.connect(db_path)
+    raw.executescript(V1_JOBS_TABLE)
+    raw.execute(
+        "INSERT INTO jobs (program, task, input, created_at)"
+        " VALUES ('sernet', 'echo', 'old job', 1.0)"
+    )
+    raw.commit()
+    raw.execute("PRAGMA user_version = 1")
+    raw.close()
+
+    conn = jobs.connect(db_path)
+    old = jobs.get(conn, 1)
+    assert old.input == "old job"
+    assert old.no_cache is False
+    assert old.cache_hit is False
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == jobs.SCHEMA_VERSION
+    assert cache.stats(conn) == {"entries": 0, "hits": 0}
+    new_id = jobs.submit(conn, "opint", "echo", "new job", no_cache=True)
+    assert jobs.get(conn, new_id).no_cache is True
+    conn.close()
+
+    jobs.connect(db_path).close()  # opening it again must not fail

@@ -19,19 +19,31 @@ import sys
 import time
 from typing import List, Optional
 
-from hephaestus import jobs, tasks
+from hephaestus import cache, jobs, tasks
 
 log = logging.getLogger("hephaestus.worker")
+
+PURGE_EVERY = 3600.0  # seconds between removals of expired cache entries
 
 
 def _execute(conn: sqlite3.Connection, job: jobs.Job) -> None:
     """Run one claimed job and record its outcome. Never raises for a bad task."""
-    func = tasks.get(job.task)
-    if func is None:
+    task = tasks.get(job.task)
+    if task is None:
         jobs.fail(conn, job.id, f"unknown task: {job.task}")
         return
+
+    use_cache = not job.no_cache and task.ttl_seconds > 0
+    key = ""
+    if use_cache:
+        key = cache.make_key(job.task, task.version, job.params, job.input)
+        hit, value = cache.get(conn, key)
+        if hit:
+            jobs.finish(conn, job.id, value, cache_hit=True)
+            return
+
     try:
-        result = func(job.input, job.params)
+        result = task.func(job.input, job.params)
     except Exception as exc:  # a failing task must never stop the worker
         jobs.fail(conn, job.id, f"{type(exc).__name__}: {exc}")
         return
@@ -39,6 +51,9 @@ def _execute(conn: sqlite3.Connection, job: jobs.Job) -> None:
         jobs.finish(conn, job.id, result)
     except (TypeError, ValueError) as exc:
         jobs.fail(conn, job.id, f"result is not JSON-serialisable: {exc}")
+        return
+    if use_cache:  # only successful results are ever cached
+        cache.put(conn, key, job.task, result, task.ttl_seconds)
 
 
 def run_one(conn: sqlite3.Connection) -> bool:
@@ -50,11 +65,18 @@ def run_one(conn: sqlite3.Connection) -> bool:
     _execute(conn, job)
     final = jobs.get(conn, job.id)
     log.info(
-        "job %s [%s/%s] %s in %.2fs",
+        "job %s [%s/%s] %s%s in %.2fs",
         job.id, job.program, job.task, final.status if final else "?",
+        " (cached)" if final and final.cache_hit else "",
         time.monotonic() - started,
     )
     return True
+
+
+def _purge(conn: sqlite3.Connection) -> None:
+    removed = cache.purge_expired(conn)
+    if removed:
+        log.info("removed %d expired cache entries", removed)
 
 
 def run(
@@ -67,9 +89,14 @@ def run(
     requeued = jobs.recover(conn)
     if requeued:
         log.info("recovered %d job(s) left running by the last worker", requeued)
+    _purge(conn)
+    last_purge = time.monotonic()
     processed = 0
     try:
         while True:
+            if time.monotonic() - last_purge >= PURGE_EVERY:
+                _purge(conn)
+                last_purge = time.monotonic()
             if run_one(conn):
                 processed += 1
                 continue

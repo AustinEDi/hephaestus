@@ -2,8 +2,8 @@
 
 A local LLM job service for small devices (built for a phone in Termux). Other
 programs submit text jobs to a queue; one worker runs them one at a time.
-Nothing talks to a model yet: this is step 1, the queue, the client library
-and the worker, tested with two dummy tasks.
+Nothing talks to a model yet. So far: the queue, the client library, the
+worker and the exact result cache, tested with two dummy tasks.
 
 ## Install
 
@@ -28,13 +28,29 @@ start (at most 3 attempts, then it is marked failed).
         job = hep.wait(job_id, timeout=60)
         print(job.status, job.result)   # done {'words': 3, 'chars': 13}
 
-Dummy tasks in step 1: `echo` and `count_words`.
+Dummy tasks so far: `echo` and `count_words`.
+
+## The cache
+
+If the same task runs again on the same input and parameters, the stored
+result is returned and the task does not run (`job.cache_hit` is True).
+
+- **Key**: a hash of task name, task version, parameters and input text.
+- **Expiry**: every entry expires (default 30 days per task). Expired entries
+  are never served, and the worker deletes them at start and then hourly.
+- **Task version**: when a task's prompt or logic changes, bump its version in
+  `tasks.register(name, version=...)`; old results then stop being reused.
+- **Never cached**: failed jobs, jobs submitted with `no_cache=True`, and tasks
+  registered with `ttl_days=0`.
+- **Privacy**: the cache stores the result, never the input text. Use
+  `hep.submit(..., no_cache=True)` for sensitive content so even the result is
+  not kept.
 
 ## How it behaves
 
 - **One SQLite file**, default `~/.hephaestus/hephaestus.db` (override with the
   `HEPHAESTUS_DB` environment variable or `--db`). Keep it in the Debian home,
-  not on `/sdcard`.
+  not on `/sdcard`. Older database files are upgraded automatically.
 - **Fair queue**: programs take turns, so one busy program cannot starve the
   others. Priority orders jobs inside one program only.
 - **A failing task never stops the worker**: the job is marked failed with the
@@ -43,7 +59,8 @@ Dummy tasks in step 1: `echo` and `count_words`.
 
 ## Layout
 
-    src/hephaestus/jobs.py     the queue (SQLite table, claim, recover)
+    src/hephaestus/jobs.py     the database and the queue (claim, recover)
+    src/hephaestus/cache.py    the exact-match result cache
     src/hephaestus/client.py   what other programs import
     src/hephaestus/worker.py   the loop that runs jobs
     src/hephaestus/tasks.py    task registry (dummy tasks for now)
@@ -51,8 +68,8 @@ Dummy tasks in step 1: `echo` and `count_words`.
 
 ## Build steps
 
-1. Queue, client library, worker with dummy tasks (this step)
-2. Exact cache with expiry
+1. Queue, client library, worker with dummy tasks (done)
+2. Exact cache with expiry (this step)
 3. Chunker, regex and normalizer workers, redactor
 4. Engine interface with one small model
 5. `extract` with verifier and grounding check

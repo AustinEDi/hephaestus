@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "hephaestus"
-version = "0.1.0"
+version = "0.2.0"
 description = "Local LLM job service: a queue, a worker and task pipelines for small models."
 readme = "README.md"
 requires-python = ">=3.9"

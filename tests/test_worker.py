@@ -1,6 +1,16 @@
 import logging
 
-from hephaestus import Client, jobs, tasks, worker
+import pytest
+
+from hephaestus import Client, cache, jobs, tasks, worker
+
+CALLS = {"counted": 0, "flaky": 0, "uncached": 0}
+
+
+@pytest.fixture(autouse=True)
+def reset_calls():
+    for name in CALLS:
+        CALLS[name] = 0
 
 
 @tasks.register("boom")
@@ -11,6 +21,26 @@ def _boom(text, params):
 @tasks.register("not_json")
 def _not_json(text, params):
     return object()
+
+
+@tasks.register("counted")
+def _counted(text, params):
+    CALLS["counted"] += 1
+    return text.upper()
+
+
+@tasks.register("flaky")
+def _flaky(text, params):
+    CALLS["flaky"] += 1
+    if CALLS["flaky"] == 1:
+        raise RuntimeError("first call fails")
+    return "ok"
+
+
+@tasks.register("uncached", ttl_days=0)
+def _uncached(text, params):
+    CALLS["uncached"] += 1
+    return text
 
 
 def test_run_one_on_an_empty_queue_returns_false(conn):
@@ -97,3 +127,93 @@ def test_main_with_once_processes_the_queue_and_exits(db_path):
     conn = jobs.connect(db_path)
     assert jobs.get(conn, job_id).status == jobs.DONE
     conn.close()
+
+
+def run_all(conn):
+    while worker.run_one(conn):
+        pass
+
+
+def test_the_same_job_twice_runs_the_task_once(conn):
+    first = jobs.submit(conn, "sernet", "counted", "abc")
+    second = jobs.submit(conn, "opint", "counted", "abc")
+    run_all(conn)
+    assert CALLS["counted"] == 1
+    assert jobs.get(conn, first).cache_hit is False
+    assert jobs.get(conn, second).cache_hit is True
+    assert jobs.get(conn, first).result == "ABC"
+    assert jobs.get(conn, second).result == "ABC"
+
+
+def test_a_different_input_or_params_is_not_a_hit(conn):
+    jobs.submit(conn, "sernet", "counted", "abc")
+    jobs.submit(conn, "sernet", "counted", "abd")
+    jobs.submit(conn, "sernet", "counted", "abc", {"mode": "x"})
+    run_all(conn)
+    assert CALLS["counted"] == 3
+
+
+def test_no_cache_jobs_always_run_and_store_nothing(conn):
+    jobs.submit(conn, "sernet", "counted", "abc", no_cache=True)
+    jobs.submit(conn, "sernet", "counted", "abc", no_cache=True)
+    run_all(conn)
+    assert CALLS["counted"] == 2
+    assert cache.stats(conn)["entries"] == 0
+
+
+def test_a_no_cache_job_does_not_read_an_existing_entry(conn):
+    jobs.submit(conn, "sernet", "counted", "abc")
+    run_all(conn)
+    private = jobs.submit(conn, "sernet", "counted", "abc", no_cache=True)
+    run_all(conn)
+    assert CALLS["counted"] == 2
+    assert jobs.get(conn, private).cache_hit is False
+
+
+def test_tasks_with_zero_lifetime_are_never_cached(conn):
+    jobs.submit(conn, "sernet", "uncached", "abc")
+    jobs.submit(conn, "sernet", "uncached", "abc")
+    run_all(conn)
+    assert CALLS["uncached"] == 2
+    assert cache.stats(conn)["entries"] == 0
+
+
+def test_failed_jobs_are_not_cached(conn):
+    first = jobs.submit(conn, "sernet", "flaky", "abc")
+    second = jobs.submit(conn, "sernet", "flaky", "abc")
+    run_all(conn)
+    assert jobs.get(conn, first).status == jobs.FAILED
+    assert jobs.get(conn, second).status == jobs.DONE
+    assert CALLS["flaky"] == 2
+    assert cache.stats(conn)["entries"] == 1
+
+
+def test_expired_entries_are_not_served(conn):
+    jobs.submit(conn, "sernet", "counted", "abc")
+    run_all(conn)
+    conn.execute("UPDATE cache SET expires_at = 0")
+    again = jobs.submit(conn, "sernet", "counted", "abc")
+    run_all(conn)
+    assert CALLS["counted"] == 2
+    assert jobs.get(conn, again).cache_hit is False
+
+
+def test_the_worker_removes_expired_entries_when_it_starts(db_path):
+    conn = jobs.connect(db_path)
+    cache.put(conn, "stale", "echo", "v", 60, now=0)
+    cache.put(conn, "fresh", "echo", "v", 10**9)
+    conn.close()
+    worker.run(db_path, stop_when_idle=True)
+    conn = jobs.connect(db_path)
+    assert cache.stats(conn)["entries"] == 1
+    conn.close()
+
+
+def test_cached_jobs_are_logged_without_the_input(db_path, caplog):
+    with Client("sernet", db_path) as client:
+        client.submit("echo", "secret-client-text")
+        client.submit("echo", "secret-client-text")
+    with caplog.at_level(logging.INFO, logger="hephaestus.worker"):
+        worker.run(db_path, stop_when_idle=True)
+    assert "(cached)" in caplog.text
+    assert "secret-client-text" not in caplog.text

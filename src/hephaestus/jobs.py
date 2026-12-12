@@ -1,7 +1,8 @@
-"""The job queue: one SQLite file with one table.
+"""The job queue, and the one SQLite file everything is stored in.
 
 Every other part of Hephaestus builds on this module. It knows nothing about
-models or tasks, only about jobs and their status.
+models or tasks, only about jobs and their status. All tables of the database
+(jobs and the result cache) are created here, in `connect`.
 
 Status flow:  queued -> running -> done | failed
 
@@ -29,7 +30,7 @@ FAILED = "failed"
 # many times, so a job that crashes the worker cannot loop forever.
 MAX_ATTEMPTS = 3
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS jobs (
@@ -44,11 +45,23 @@ CREATE TABLE IF NOT EXISTS jobs (
     claim_seq   INTEGER,
     result      TEXT,
     error       TEXT,
+    no_cache    INTEGER NOT NULL DEFAULT 0,
+    cache_hit   INTEGER NOT NULL DEFAULT 0,
     created_at  REAL    NOT NULL,
     started_at  REAL,
     finished_at REAL
 );
 CREATE INDEX IF NOT EXISTS jobs_pick ON jobs (status, program, priority, id);
+
+CREATE TABLE IF NOT EXISTS cache (
+    key        TEXT    PRIMARY KEY,
+    task       TEXT    NOT NULL,
+    result     TEXT    NOT NULL,
+    created_at REAL    NOT NULL,
+    expires_at REAL    NOT NULL,
+    hits       INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS cache_expires ON cache (expires_at);
 """
 
 # Pick the next job: the program served longest ago first (never served = 0),
@@ -83,6 +96,8 @@ class Job:
     created_at: float
     started_at: Optional[float]
     finished_at: Optional[float]
+    no_cache: bool
+    cache_hit: bool
 
 
 def default_db_path() -> Path:
@@ -115,9 +130,21 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
             f"database schema version {version} is newer than this "
             f"Hephaestus ({SCHEMA_VERSION}); update Hephaestus"
         )
-    conn.executescript(_SCHEMA)
+    conn.executescript(_SCHEMA)  # a fresh database gets the newest shape
+    if version == 1:
+        _migrate_1_to_2(conn)
     if version < SCHEMA_VERSION:
         conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+
+
+def _migrate_1_to_2(conn: sqlite3.Connection) -> None:
+    """Step 2 added two columns to jobs (the cache table is created above)."""
+    existing = {row["name"] for row in conn.execute("PRAGMA table_info(jobs)")}
+    for column in ("no_cache", "cache_hit"):
+        if column not in existing:
+            conn.execute(
+                f"ALTER TABLE jobs ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0"
+            )
 
 
 @contextmanager
@@ -147,6 +174,8 @@ def _to_job(row: sqlite3.Row) -> Job:
         created_at=row["created_at"],
         started_at=row["started_at"],
         finished_at=row["finished_at"],
+        no_cache=bool(row["no_cache"]),
+        cache_hit=bool(row["cache_hit"]),
     )
 
 
@@ -157,8 +186,13 @@ def submit(
     text: str,
     params: Optional[Dict[str, Any]] = None,
     priority: int = 0,
+    no_cache: bool = False,
 ) -> int:
-    """Add a job to the queue and return its id."""
+    """Add a job to the queue and return its id.
+
+    With no_cache=True the result is neither read from nor written to the
+    cache (use it for sensitive content).
+    """
     if not isinstance(program, str) or not program.strip():
         raise ValueError("program must be a non-empty string")
     if not isinstance(task, str) or not task.strip():
@@ -168,9 +202,9 @@ def submit(
     params_json = json.dumps(params or {})  # TypeError if not JSON-serialisable
     cur = conn.execute(
         "INSERT INTO jobs (program, task, input, params, priority, status,"
-        " created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        " no_cache, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         (program.strip(), task.strip(), text, params_json, int(priority),
-         QUEUED, time.time()),
+         QUEUED, int(bool(no_cache)), time.time()),
     )
     return int(cur.lastrowid)
 
@@ -200,17 +234,23 @@ def claim_next(conn: sqlite3.Connection) -> Optional[Job]:
     return get(conn, row["id"])
 
 
-def finish(conn: sqlite3.Connection, job_id: int, result: Any) -> None:
+def finish(
+    conn: sqlite3.Connection,
+    job_id: int,
+    result: Any,
+    cache_hit: bool = False,
+) -> None:
     """Store a result and mark the job done.
 
-    Raises TypeError if the result cannot be stored as JSON; the job is left
-    untouched so the caller can fail it instead.
+    cache_hit records that the result came from the cache, not from running
+    the task. Raises TypeError if the result cannot be stored as JSON; the job
+    is left untouched so the caller can fail it instead.
     """
     payload = json.dumps(result)
     conn.execute(
-        "UPDATE jobs SET status = ?, result = ?, error = NULL, finished_at = ?"
-        " WHERE id = ? AND status = ?",
-        (DONE, payload, time.time(), job_id, RUNNING),
+        "UPDATE jobs SET status = ?, result = ?, error = NULL, cache_hit = ?,"
+        " finished_at = ? WHERE id = ? AND status = ?",
+        (DONE, payload, int(cache_hit), time.time(), job_id, RUNNING),
     )
 
 
