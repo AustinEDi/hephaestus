@@ -1,0 +1,110 @@
+"""The worker: takes jobs from the queue one at a time and runs them.
+
+Run it with:   hephaestus-worker      (or: python -m hephaestus.worker)
+
+There must only ever be one worker process. If it stops in the middle of a
+job (crash, Android killing Termux, Ctrl+C), that job is picked up again the
+next time the worker starts.
+
+Logs contain job ids, program, task and status only, never the input text.
+"""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import os
+import sqlite3
+import sys
+import time
+from typing import List, Optional
+
+from hephaestus import jobs, tasks
+
+log = logging.getLogger("hephaestus.worker")
+
+
+def _execute(conn: sqlite3.Connection, job: jobs.Job) -> None:
+    """Run one claimed job and record its outcome. Never raises for a bad task."""
+    func = tasks.get(job.task)
+    if func is None:
+        jobs.fail(conn, job.id, f"unknown task: {job.task}")
+        return
+    try:
+        result = func(job.input, job.params)
+    except Exception as exc:  # a failing task must never stop the worker
+        jobs.fail(conn, job.id, f"{type(exc).__name__}: {exc}")
+        return
+    try:
+        jobs.finish(conn, job.id, result)
+    except (TypeError, ValueError) as exc:
+        jobs.fail(conn, job.id, f"result is not JSON-serialisable: {exc}")
+
+
+def run_one(conn: sqlite3.Connection) -> bool:
+    """Process the next queued job. Returns False if the queue was empty."""
+    job = jobs.claim_next(conn)
+    if job is None:
+        return False
+    started = time.monotonic()
+    _execute(conn, job)
+    final = jobs.get(conn, job.id)
+    log.info(
+        "job %s [%s/%s] %s in %.2fs",
+        job.id, job.program, job.task, final.status if final else "?",
+        time.monotonic() - started,
+    )
+    return True
+
+
+def run(
+    db_path: Optional[os.PathLike] = None,
+    poll: float = 1.0,
+    stop_when_idle: bool = False,
+) -> int:
+    """Process jobs until stopped. Returns how many jobs were processed."""
+    conn = jobs.connect(db_path)
+    requeued = jobs.recover(conn)
+    if requeued:
+        log.info("recovered %d job(s) left running by the last worker", requeued)
+    processed = 0
+    try:
+        while True:
+            if run_one(conn):
+                processed += 1
+                continue
+            if stop_when_idle:
+                break
+            time.sleep(poll)
+    except KeyboardInterrupt:
+        log.info("stopped; a job interrupted mid-run is retried at next start")
+    finally:
+        conn.close()
+    return processed
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="hephaestus-worker",
+        description="Run the Hephaestus job worker.",
+    )
+    parser.add_argument(
+        "--db",
+        help="SQLite file (default: $HEPHAESTUS_DB or ~/.hephaestus/hephaestus.db)",
+    )
+    parser.add_argument(
+        "--poll", type=float, default=1.0,
+        help="seconds to sleep when the queue is empty (default 1.0)",
+    )
+    parser.add_argument(
+        "--once", action="store_true",
+        help="process what is queued, then exit",
+    )
+    args = parser.parse_args(argv)
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
+    run(args.db, poll=args.poll, stop_when_idle=args.once)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,252 @@
+"""The job queue: one SQLite file with one table.
+
+Every other part of Hephaestus builds on this module. It knows nothing about
+models or tasks, only about jobs and their status.
+
+Status flow:  queued -> running -> done | failed
+
+Fairness: programs take turns. Each time a job is claimed, the program that was
+served longest ago goes next. Priority only orders jobs inside one program.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import time
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Dict, Iterator, Optional
+
+QUEUED = "queued"
+RUNNING = "running"
+DONE = "done"
+FAILED = "failed"
+
+# A job that was running when the worker stopped is retried, but only this
+# many times, so a job that crashes the worker cannot loop forever.
+MAX_ATTEMPTS = 3
+
+SCHEMA_VERSION = 1
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS jobs (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    program     TEXT    NOT NULL,
+    task        TEXT    NOT NULL,
+    input       TEXT    NOT NULL,
+    params      TEXT    NOT NULL DEFAULT '{}',
+    priority    INTEGER NOT NULL DEFAULT 0,
+    status      TEXT    NOT NULL DEFAULT 'queued',
+    attempts    INTEGER NOT NULL DEFAULT 0,
+    claim_seq   INTEGER,
+    result      TEXT,
+    error       TEXT,
+    created_at  REAL    NOT NULL,
+    started_at  REAL,
+    finished_at REAL
+);
+CREATE INDEX IF NOT EXISTS jobs_pick ON jobs (status, program, priority, id);
+"""
+
+# Pick the next job: the program served longest ago first (never served = 0),
+# then highest priority, then oldest job.
+_PICK_NEXT = """
+SELECT j.id
+FROM jobs j
+JOIN (
+    SELECT q.program AS program, COALESCE(MAX(a.claim_seq), 0) AS last_seq
+    FROM (SELECT DISTINCT program FROM jobs WHERE status = 'queued') q
+    LEFT JOIN jobs a ON a.program = q.program
+    GROUP BY q.program
+) p ON p.program = j.program
+WHERE j.status = 'queued'
+ORDER BY p.last_seq ASC, j.priority DESC, j.id ASC
+LIMIT 1
+"""
+
+
+@dataclass
+class Job:
+    id: int
+    program: str
+    task: str
+    input: str
+    params: Dict[str, Any]
+    priority: int
+    status: str
+    attempts: int
+    result: Any
+    error: Optional[str]
+    created_at: float
+    started_at: Optional[float]
+    finished_at: Optional[float]
+
+
+def default_db_path() -> Path:
+    """$HEPHAESTUS_DB if set, else ~/.hephaestus/hephaestus.db.
+
+    Keep the database inside the Debian home, not on /sdcard: SQLite's
+    write-ahead log is unreliable on shared storage.
+    """
+    env = os.environ.get("HEPHAESTUS_DB")
+    if env:
+        return Path(env)
+    return Path.home() / ".hephaestus" / "hephaestus.db"
+
+
+def connect(path: Optional[os.PathLike] = None) -> sqlite3.Connection:
+    """Open (and if needed create) the queue database."""
+    db_path = Path(path) if path is not None else default_db_path()
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(db_path, timeout=30, isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    _ensure_schema(conn)
+    return conn
+
+
+def _ensure_schema(conn: sqlite3.Connection) -> None:
+    version = conn.execute("PRAGMA user_version").fetchone()[0]
+    if version > SCHEMA_VERSION:
+        raise RuntimeError(
+            f"database schema version {version} is newer than this "
+            f"Hephaestus ({SCHEMA_VERSION}); update Hephaestus"
+        )
+    conn.executescript(_SCHEMA)
+    if version < SCHEMA_VERSION:
+        conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+
+
+@contextmanager
+def _write(conn: sqlite3.Connection) -> Iterator[None]:
+    """One write transaction: takes the write lock now, commits or rolls back."""
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+    conn.execute("COMMIT")
+
+
+def _to_job(row: sqlite3.Row) -> Job:
+    return Job(
+        id=row["id"],
+        program=row["program"],
+        task=row["task"],
+        input=row["input"],
+        params=json.loads(row["params"]),
+        priority=row["priority"],
+        status=row["status"],
+        attempts=row["attempts"],
+        result=None if row["result"] is None else json.loads(row["result"]),
+        error=row["error"],
+        created_at=row["created_at"],
+        started_at=row["started_at"],
+        finished_at=row["finished_at"],
+    )
+
+
+def submit(
+    conn: sqlite3.Connection,
+    program: str,
+    task: str,
+    text: str,
+    params: Optional[Dict[str, Any]] = None,
+    priority: int = 0,
+) -> int:
+    """Add a job to the queue and return its id."""
+    if not isinstance(program, str) or not program.strip():
+        raise ValueError("program must be a non-empty string")
+    if not isinstance(task, str) or not task.strip():
+        raise ValueError("task must be a non-empty string")
+    if not isinstance(text, str):
+        raise ValueError("input must be text (str)")
+    params_json = json.dumps(params or {})  # TypeError if not JSON-serialisable
+    cur = conn.execute(
+        "INSERT INTO jobs (program, task, input, params, priority, status,"
+        " created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (program.strip(), task.strip(), text, params_json, int(priority),
+         QUEUED, time.time()),
+    )
+    return int(cur.lastrowid)
+
+
+def get(conn: sqlite3.Connection, job_id: int) -> Optional[Job]:
+    row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+    return None if row is None else _to_job(row)
+
+
+def claim_next(conn: sqlite3.Connection) -> Optional[Job]:
+    """Take the next job (fair across programs) and mark it running.
+
+    Returns None when nothing is queued.
+    """
+    with _write(conn):
+        row = conn.execute(_PICK_NEXT).fetchone()
+        if row is None:
+            return None
+        seq = conn.execute(
+            "SELECT COALESCE(MAX(claim_seq), 0) + 1 FROM jobs"
+        ).fetchone()[0]
+        conn.execute(
+            "UPDATE jobs SET status = ?, attempts = attempts + 1,"
+            " claim_seq = ?, started_at = ? WHERE id = ?",
+            (RUNNING, seq, time.time(), row["id"]),
+        )
+    return get(conn, row["id"])
+
+
+def finish(conn: sqlite3.Connection, job_id: int, result: Any) -> None:
+    """Store a result and mark the job done.
+
+    Raises TypeError if the result cannot be stored as JSON; the job is left
+    untouched so the caller can fail it instead.
+    """
+    payload = json.dumps(result)
+    conn.execute(
+        "UPDATE jobs SET status = ?, result = ?, error = NULL, finished_at = ?"
+        " WHERE id = ? AND status = ?",
+        (DONE, payload, time.time(), job_id, RUNNING),
+    )
+
+
+def fail(conn: sqlite3.Connection, job_id: int, error: str) -> None:
+    conn.execute(
+        "UPDATE jobs SET status = ?, error = ?, finished_at = ?"
+        " WHERE id = ? AND status = ?",
+        (FAILED, error, time.time(), job_id, RUNNING),
+    )
+
+
+def recover(conn: sqlite3.Connection) -> int:
+    """Handle jobs left 'running' by a worker that stopped mid-job.
+
+    Call once when the worker starts (there is only ever one worker). Jobs
+    with attempts left go back to the queue; the rest are marked failed.
+    Returns how many were requeued.
+    """
+    with _write(conn):
+        conn.execute(
+            "UPDATE jobs SET status = ?, error = ?, finished_at = ?"
+            " WHERE status = ? AND attempts >= ?",
+            (FAILED,
+             f"gave up after {MAX_ATTEMPTS} attempts (worker stopped mid-job)",
+             time.time(), RUNNING, MAX_ATTEMPTS),
+        )
+        cur = conn.execute(
+            "UPDATE jobs SET status = ? WHERE status = ?", (QUEUED, RUNNING)
+        )
+        return cur.rowcount
+
+
+def counts(conn: sqlite3.Connection) -> Dict[str, int]:
+    """Number of jobs per status (all four statuses always present)."""
+    out = {QUEUED: 0, RUNNING: 0, DONE: 0, FAILED: 0}
+    rows = conn.execute("SELECT status, COUNT(*) AS n FROM jobs GROUP BY status")
+    for row in rows:
+        out[row["status"]] = row["n"]
+    return out
