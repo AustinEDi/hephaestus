@@ -3,7 +3,8 @@
 A local LLM job service for small devices (built for a phone in Termux). Other
 programs submit text jobs to a queue; one worker runs them one at a time.
 Nothing talks to a model yet. So far: the queue, the client library, the
-worker and the exact result cache, tested with two dummy tasks.
+worker, the exact result cache, and two real tasks that need no model
+(`normalize` and `redact`).
 
 ## Install
 
@@ -28,7 +29,31 @@ start (at most 3 attempts, then it is marked failed).
         job = hep.wait(job_id, timeout=60)
         print(job.status, job.result)   # done {'words': 3, 'chars': 13}
 
-Dummy tasks so far: `echo` and `count_words`.
+Tasks so far: `echo` and `count_words` (dummies), `normalize` and `redact`.
+
+## normalize and redact (no model)
+
+    hep.submit("normalize", "R4 310,55", {"kind": "amount"})
+    # -> {"kind": "amount", "value": "4310.55", "ok": True}
+
+Kinds: `amount`, `date` (add `"day_first": False` for month-first), `phone`,
+`sa_id`, `vat`, `company`. An unclear value gives `"value": None, "ok": False`;
+it is never guessed. `company` returns a comparison key (lower case, no
+punctuation, no "Pty"/"Ltd"), not a display name.
+
+    hep.submit("redact", "Call 060 849 2258, ID 8001015009087")
+    # -> {"text": "Call [PHONE_1], ID [ID_1]", "counts": {...}}
+
+Masks SA ID numbers (real date and checksum), card numbers (Luhn), email
+addresses, bank account numbers after a label like "Account no", and SA phone
+numbers. Optional `{"kinds": ["email", "phone"]}` limits what is masked.
+The queue task returns the masked text only, never the originals, because job
+results are stored. Python code inside Hephaestus can call
+`redact.redact()` to get the original-to-placeholder mapping, keep it in
+memory, and `redact.restore()` it onto a model's answer.
+
+Both tasks are never cached (they are instant, and redact results contain
+client text). Shared regexes and checksums live in `patterns.py`.
 
 ## The cache
 
@@ -63,17 +88,21 @@ result is returned and the task does not run (`job.cache_hit` is True).
     src/hephaestus/cache.py    the exact-match result cache
     src/hephaestus/client.py   what other programs import
     src/hephaestus/worker.py   the loop that runs jobs
-    src/hephaestus/tasks.py    task registry (dummy tasks for now)
+    src/hephaestus/tasks.py    task registry
+    src/hephaestus/patterns.py shared regexes and checksums (Luhn, SA ID)
+    src/hephaestus/normalize.py amounts, dates, phones, IDs, VAT, company keys
+    src/hephaestus/redact.py   masks personal identifiers
     tests/                     pytest
 
 ## Build steps
 
 1. Queue, client library, worker with dummy tasks (done)
-2. Exact cache with expiry (this step)
-3. Chunker, regex and normalizer workers, redactor
-4. Engine interface with one small model
-5. `extract` with verifier and grounding check
-6. `summarize` with map-reduce, `classify`, `ask_document`, `compare`
-7. Two-tier routing and escalation
-8. Semantic cache, entity matcher, job-log chat
-9. Laptop profile
+2. Exact cache with expiry (done)
+3. Normalizer and redactor (this step)
+4. Chunker and regex finder
+5. Engine interface with one small model
+6. `extract` with verifier and grounding check
+7. `summarize` with map-reduce, `classify`, `ask_document`, `compare`
+8. Two-tier routing and escalation
+9. Semantic cache, entity matcher, job-log chat
+10. Laptop profile

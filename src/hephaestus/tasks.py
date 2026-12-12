@@ -5,15 +5,21 @@ Each task has a version and a cache lifetime:
     cached by the old version are never reused;
   - `ttl_days` is how long a result may be reused; 0 means never cache.
 
-Step 1 and 2 only have two dummy tasks so the queue, worker and cache can be
-tested end to end. Real tasks (extract, classify, ...) are registered here in
-later steps.
+Tasks so far: two dummy tasks (echo, count_words) and two real ones that need
+no model (normalize, redact). The model-based tasks (extract, classify, ...)
+are registered here in later steps.
+
+normalize and redact are registered with ttl_days=0: they are instant, so
+caching saves nothing, and redact results contain client text that should not
+be kept in the cache.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional
+
+from hephaestus import normalize, redact
 
 TaskFunc = Callable[[str, Dict[str, Any]], Any]
 
@@ -67,3 +73,30 @@ def echo(text: str, params: Dict[str, Any]) -> Any:
 def count_words(text: str, params: Dict[str, Any]) -> Any:
     """Return the word and character counts of the input."""
     return {"words": len(text.split()), "chars": len(text)}
+
+
+@register("normalize", ttl_days=0)
+def normalize_task(text: str, params: Dict[str, Any]) -> Any:
+    """Normalize one value. params: kind (required), day_first (dates only).
+
+    Returns {"kind", "value", "ok"}; value is None (ok False) if the input
+    cannot be read with confidence.
+    """
+    kind = params.get("kind")
+    if kind not in normalize.KINDS:
+        choices = ", ".join(normalize.KINDS)
+        raise ValueError(f"params.kind is required; one of: {choices}")
+    value = normalize.normalize(kind, text, day_first=params.get("day_first", True))
+    return {"kind": kind, "value": value, "ok": value is not None}
+
+
+@register("redact", ttl_days=0)
+def redact_task(text: str, params: Dict[str, Any]) -> Any:
+    """Mask personal identifiers. params: kinds (optional list).
+
+    Returns {"text": masked text, "counts": {kind: number masked}}. The original
+    values are deliberately not returned: a job result is stored in the
+    database, and the point of redacting is to keep the originals out of it.
+    """
+    result = redact.redact(text, params.get("kinds"))
+    return {"text": result.text, "counts": result.counts}
