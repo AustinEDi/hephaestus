@@ -271,3 +271,16 @@ def extract(
         "chunks": len(chunks),
         "model_calls": calls,
     }
+
+
+def result_ok(result: Dict[str, Any]) -> bool:
+    """Is this extract result good enough to keep without a second opinion?
+
+    Not if a required field is missing, or if the model gave a value that the
+    checks threw out (not in the document, not a valid date, bad JSON). A
+    plain "not found" for an optional field is fine: the document may simply
+    not contain it.
+    """
+    if not result["complete"]:
+        return False
+    return all(e["reason"] in (None, "not found") for e in result["fields"].values())

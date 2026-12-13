@@ -179,11 +179,12 @@ def test_recover_gives_up_after_max_attempts(conn):
 
 
 def test_counts_lists_every_status(conn):
-    assert jobs.counts(conn) == {"queued": 0, "running": 0, "done": 0, "failed": 0}
+    empty = {"queued": 0, "running": 0, "escalate": 0, "done": 0, "failed": 0}
+    assert jobs.counts(conn) == empty
     jobs.submit(conn, "sernet", "echo", "1")
     jobs.submit(conn, "sernet", "echo", "2")
     jobs.claim_next(conn)
-    assert jobs.counts(conn) == {"queued": 1, "running": 1, "done": 0, "failed": 0}
+    assert jobs.counts(conn) == {**empty, "queued": 1, "running": 1}
 
 
 def test_reopening_the_database_keeps_the_jobs(db_path):
@@ -258,3 +259,26 @@ def test_a_step_1_database_is_migrated_and_keeps_its_jobs(db_path):
     conn.close()
 
     jobs.connect(db_path).close()  # opening it again must not fail
+
+
+def test_park_and_claim_escalation(conn):
+    first = jobs.submit(conn, "sernet", "echo", "1")
+    second = jobs.submit(conn, "sernet", "echo", "2")
+    jobs.claim_next(conn)
+    jobs.claim_next(conn)
+    jobs.park(conn, second, {"first": "answer"})
+    jobs.park(conn, first, {"first": "other"})
+    assert jobs.counts(conn)["escalate"] == 2
+    assert jobs.claim_next(conn) is None  # parked jobs are not in the queue
+    got = jobs.claim_escalation(conn)
+    assert (got.id, got.status, got.attempts) == (first, jobs.RUNNING, 2)
+    assert got.result == {"first": "other"}
+    jobs.finish(conn, first, {"final": 1})
+    assert jobs.claim_escalation(conn).id == second
+    assert jobs.claim_escalation(conn) is None
+
+
+def test_park_only_applies_to_a_running_job(conn):
+    job_id = jobs.submit(conn, "sernet", "echo", "1")
+    jobs.park(conn, job_id, {"x": 1})  # still queued: ignored
+    assert jobs.get(conn, job_id).status == jobs.QUEUED

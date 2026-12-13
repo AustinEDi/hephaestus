@@ -5,6 +5,10 @@ models or tasks, only about jobs and their status. All tables of the database
 (jobs and the result cache) are created here, in `connect`.
 
 Status flow:  queued -> running -> done | failed
+              queued -> running -> escalate -> running -> done | failed
+"escalate" parks a job whose result from the small model failed its checks; the
+worker retries it with the bigger model once no queued jobs are left, so the
+two models are not swapped in and out for every job.
 
 Fairness: programs take turns. Each time a job is claimed, the program that was
 served longest ago goes next. Priority only orders jobs inside one program.
@@ -25,6 +29,7 @@ QUEUED = "queued"
 RUNNING = "running"
 DONE = "done"
 FAILED = "failed"
+ESCALATE = "escalate"  # small model failed its checks; waits for the big one
 
 # A job that was running when the worker stopped is retried, but only this
 # many times, so a job that crashes the worker cannot loop forever.
@@ -271,6 +276,31 @@ def finish(
     )
 
 
+def park(conn: sqlite3.Connection, job_id: int, result: Any) -> None:
+    """Keep the small model's result and queue the job for the bigger model."""
+    payload = json.dumps(result)
+    conn.execute(
+        "UPDATE jobs SET status = ?, result = ? WHERE id = ? AND status = ?",
+        (ESCALATE, payload, job_id, RUNNING),
+    )
+
+
+def claim_escalation(conn: sqlite3.Connection) -> Optional[Job]:
+    """Take the oldest parked job and mark it running again (None if none)."""
+    with _write(conn):
+        row = conn.execute(
+            "SELECT id FROM jobs WHERE status = ? ORDER BY id LIMIT 1", (ESCALATE,)
+        ).fetchone()
+        if row is None:
+            return None
+        conn.execute(
+            "UPDATE jobs SET status = ?, attempts = attempts + 1,"
+            " started_at = ? WHERE id = ?",
+            (RUNNING, time.time(), row["id"]),
+        )
+    return get(conn, row["id"])
+
+
 def fail(conn: sqlite3.Connection, job_id: int, error: str) -> None:
     conn.execute(
         "UPDATE jobs SET status = ?, error = ?, finished_at = ?"
@@ -301,8 +331,8 @@ def recover(conn: sqlite3.Connection) -> int:
 
 
 def counts(conn: sqlite3.Connection) -> Dict[str, int]:
-    """Number of jobs per status (all four statuses always present)."""
-    out = {QUEUED: 0, RUNNING: 0, DONE: 0, FAILED: 0}
+    """Number of jobs per status (every status always present)."""
+    out = {QUEUED: 0, RUNNING: 0, ESCALATE: 0, DONE: 0, FAILED: 0}
     rows = conn.execute("SELECT status, COUNT(*) AS n FROM jobs GROUP BY status")
     for row in rows:
         out[row["status"]] = row["n"]

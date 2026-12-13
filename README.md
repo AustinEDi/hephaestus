@@ -163,6 +163,51 @@ Model tasks put the model's name (from `llama-server`) in the cache key, so a
 result made by the 0.8B model is never served after you switch to another
 model, and nothing is cached while the model is unknown.
 
+## Two models (step 9)
+
+Every model job is tried on the small model (tier A) first. Each task has a
+check (extract: required fields found and nothing rejected; classify:
+confident; summarize: no invented numbers; ask_document: supported). If the
+check fails and a bigger model (tier B) is configured, the job is **parked**
+(status `escalate`) and retried on the big model only when no queued jobs are
+left, so the models are not swapped in and out for every job. The result says
+which model answered:
+
+    "route": {"tier": "B", "escalated": true, "ok": true}
+
+`ok: false` means even the final answer failed its checks: treat it as needing
+review. If the big model is unreachable the first answer is kept, with a note.
+`Client.wait` does not return a parked job. `compare` and `prompt` have no check
+and never escalate.
+
+Configure tier B with environment variables before starting the worker:
+
+    HEPHAESTUS_MODEL_A=small  HEPHAESTUS_MODEL_B=big     # one server, two models
+    HEPHAESTUS_LLM_URL_B=http://127.0.0.1:8081           # or a second server
+
+One server, two models (llama-server "router mode", loads one model at a time).
+Check your build has it: `llama-server --help | grep -i models`. Then, in
+Termux:
+
+    A=$(ls ~/.cache/huggingface/hub/models--unsloth--Qwen3.5-0.8B-GGUF/snapshots/*/Qwen3.5-0.8B-Q4_K_M.gguf)
+    B=$(ls ~/.cache/huggingface/hub/models--unsloth--Qwen3.5-2B-GGUF/snapshots/*/Qwen3.5-2B-Q4_K_M.gguf)
+    cat > ~/hephaestus-models.ini <<EOF
+    [small]
+    model = $A
+    ctx-size = 2048
+    threads = $(nproc)
+
+    [big]
+    model = $B
+    ctx-size = 2048
+    threads = $(nproc)
+    EOF
+    llama-server --models-preset ~/hephaestus-models.ini --models-max 1 \
+        --host 127.0.0.1 --port 8080
+
+The model name is part of the cache key: change the preset name when you change
+the file behind it.
+
 ## Retention
 
 Finished jobs (done or failed) older than 90 days have their `input` and
@@ -213,7 +258,7 @@ Queued and running jobs are never touched.
 5. Job retention (done)
 6. Engine interface with one small model (done)
 7. `extract` with verifier and grounding check (done)
-8. `classify`, `summarize`, `ask_document`, `compare` (this step)
-9. Two-tier routing and escalation
+8. `classify`, `summarize`, `ask_document`, `compare` (done)
+9. Two-tier routing and escalation (this step)
 10. Semantic cache, entity matcher, job-log chat
 11. Laptop profile

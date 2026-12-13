@@ -163,3 +163,11 @@ def test_check_command(server, capsys):
     assert "OK" in capsys.readouterr().out
     assert engine.main(["--url", "http://127.0.0.1:1"]) == 1
     assert "NOT READY" in capsys.readouterr().out
+
+
+def test_model_name_is_sent_when_set(server):
+    ServerEngine(server, model="qwen-2b").complete("x")
+    assert Handler.seen[0][1]["model"] == "qwen-2b"
+    ServerEngine(server).complete("x")
+    assert "model" not in Handler.seen[1][1]
+    assert ServerEngine(server, model="qwen-2b").identity() == "qwen-2b"

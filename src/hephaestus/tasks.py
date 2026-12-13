@@ -33,6 +33,8 @@ class Task:
     version: int
     ttl_seconds: float  # 0 means results of this task are never cached
     model: bool = False  # True: the result depends on which model answers
+    # result -> good enough? A failed check sends the job to the bigger model.
+    check: Optional[Callable[[Any], bool]] = None
 
 
 _REGISTRY: Dict[str, Task] = {}
@@ -43,6 +45,7 @@ def register(
     version: int = 1,
     ttl_days: float = DEFAULT_TTL_DAYS,
     model: bool = False,
+    check: Optional[Callable[[Any], bool]] = None,
 ) -> Callable[[TaskFunc], TaskFunc]:
     """Decorator: make a function available as the task `name`."""
     if version < 1:
@@ -53,7 +56,7 @@ def register(
     def decorate(func: TaskFunc) -> TaskFunc:
         if name in _REGISTRY:
             raise ValueError(f"task already registered: {name}")
-        _REGISTRY[name] = Task(name, func, version, ttl_days * 86400, model)
+        _REGISTRY[name] = Task(name, func, version, ttl_days * 86400, model, check)
         return func
 
     return decorate
@@ -181,7 +184,7 @@ def prompt_task(text: str, params: Dict[str, Any]) -> Any:
     }
 
 
-@register("extract", version=1, model=True)
+@register("extract", version=1, model=True, check=extract.result_ok)
 def extract_task(text: str, params: Dict[str, Any]) -> Any:
     """Pull named fields out of a document and verify each one.
 
@@ -201,7 +204,7 @@ def extract_task(text: str, params: Dict[str, Any]) -> Any:
     )
 
 
-@register("classify", version=1, model=True)
+@register("classify", version=1, model=True, check=reader.classify_ok)
 def classify_task(text: str, params: Dict[str, Any]) -> Any:
     """Choose one label for a document. params: labels (list or {name: help}).
 
@@ -215,7 +218,7 @@ def classify_task(text: str, params: Dict[str, Any]) -> Any:
     )
 
 
-@register("summarize", version=1, model=True)
+@register("summarize", version=1, model=True, check=reader.summarize_ok)
 def summarize_task(text: str, params: Dict[str, Any]) -> Any:
     """Summarize a document. params: max_bullets (5), focus, chunk_chars.
 
@@ -234,7 +237,7 @@ def summarize_task(text: str, params: Dict[str, Any]) -> Any:
     )
 
 
-@register("ask_document", version=1, model=True)
+@register("ask_document", version=1, model=True, check=reader.ask_ok)
 def ask_document_task(text: str, params: Dict[str, Any]) -> Any:
     """Answer a question about a document. params: question (required),
     top_k (2), chunk_chars (1500).

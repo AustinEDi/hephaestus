@@ -169,6 +169,10 @@ def classify(text: str, labels: Dict[str, str],
     return {**base, "label": label, "confident": True, "evidence": evidence}
 
 
+def classify_ok(result: Dict[str, Any]) -> bool:
+    return bool(result["confident"])
+
+
 # --- summarize --------------------------------------------------------------
 
 
@@ -241,6 +245,10 @@ def summarize(text: str, max_bullets: int = 5, focus: Optional[str] = None,
     }
 
 
+def summarize_ok(result: Dict[str, Any]) -> bool:
+    return not result["unsupported_numbers"] and not result["cut_off"]
+
+
 # --- ask_document -----------------------------------------------------------
 
 
@@ -300,6 +308,10 @@ def ask_document(text: str, question: str, chunk_chars: int = ASK_CHUNK_CHARS,
     if not out["supported"]:
         out["reason"] = "supporting quote is not in the document"
     return out
+
+
+def ask_ok(result: Dict[str, Any]) -> bool:
+    return bool(result["supported"])
 
 
 # --- compare ----------------------------------------------------------------

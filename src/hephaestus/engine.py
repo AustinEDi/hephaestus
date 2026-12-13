@@ -19,6 +19,15 @@ Check the connection and speed:
 Settings (environment variables):
     HEPHAESTUS_LLM_URL      server address, default http://127.0.0.1:8080
     HEPHAESTUS_LLM_TIMEOUT  seconds to wait for one answer, default 300
+    HEPHAESTUS_MODEL_A      model name to ask for on tier A (llama-server router
+                            mode); leave unset if the server runs one model
+
+Two tiers (optional): tier A is the small, fast model that tries every job; tier
+B is the bigger one that only retries jobs whose result failed its checks.
+Tier B exists when one of these is set:
+    HEPHAESTUS_MODEL_B      model name on the same server (router mode)
+    HEPHAESTUS_LLM_URL_B    a different server (another phone, the laptop)
+Tasks never choose a tier; the worker does (see worker.py).
 
 `FakeEngine` is for tests: it returns scripted answers and needs no model.
 Prompts and answers are never logged.
@@ -27,6 +36,8 @@ Prompts and answers are never logged.
 from __future__ import annotations
 
 import argparse
+import contextlib
+import contextvars
 import json
 import os
 import re
@@ -35,7 +46,7 @@ import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Optional, Union
+from typing import Any, Callable, Dict, Iterator, List, Optional, Union
 
 DEFAULT_URL = "http://127.0.0.1:8080"
 DEFAULT_TIMEOUT = 300.0
@@ -91,9 +102,15 @@ class ServerEngine(Engine):
 
     name = "llama-server"
 
-    def __init__(self, url: str = DEFAULT_URL, timeout: float = DEFAULT_TIMEOUT):
+    def __init__(
+        self,
+        url: str = DEFAULT_URL,
+        timeout: float = DEFAULT_TIMEOUT,
+        model: Optional[str] = None,
+    ):
         self.url = url.rstrip("/")
         self.timeout = timeout
+        self.model = model  # asked for by name when the server hosts several
 
     def _call(self, path: str, body: Optional[dict], timeout: float) -> dict:
         data = None if body is None else json.dumps(body).encode("utf-8")
@@ -126,6 +143,8 @@ class ServerEngine(Engine):
         return reply.get("status", "ok") == "ok"
 
     def identity(self) -> str:
+        if self.model:
+            return self.model
         try:
             reply = self._call("/v1/models", None, timeout=5)
             return str(reply["data"][0]["id"])
@@ -155,6 +174,8 @@ class ServerEngine(Engine):
             # want the answer only. Servers or models without this ignore it.
             "chat_template_kwargs": {"enable_thinking": False},
         }
+        if self.model:
+            body["model"] = self.model
         if json_schema is not None:
             body["response_format"] = {
                 "type": "json_schema",
@@ -216,24 +237,86 @@ class FakeEngine(Engine):
         return "fake"
 
 
-_current: Optional[Engine] = None
+TIER_A = "A"
+TIER_B = "B"
+
+_engines: Dict[str, Engine] = {}
+_tier: "contextvars.ContextVar[str]" = contextvars.ContextVar(
+    "hephaestus_tier", default=TIER_A
+)
+
+
+def _from_environment(tier: str) -> Optional[Engine]:
+    timeout = float(os.environ.get("HEPHAESTUS_LLM_TIMEOUT", DEFAULT_TIMEOUT))
+    url = os.environ.get("HEPHAESTUS_LLM_URL", DEFAULT_URL)
+    if tier == TIER_A:
+        return ServerEngine(url, timeout, os.environ.get("HEPHAESTUS_MODEL_A"))
+    url_b = os.environ.get("HEPHAESTUS_LLM_URL_B")
+    model_b = os.environ.get("HEPHAESTUS_MODEL_B")
+    if not url_b and not model_b:
+        return None
+    return ServerEngine(url_b or url, timeout, model_b)
+
+
+def _engine_for(tier: str) -> Optional[Engine]:
+    if tier not in _engines:
+        engine = _from_environment(tier)
+        if engine is None:
+            return None
+        _engines[tier] = engine
+    return _engines[tier]
 
 
 def get_engine() -> Engine:
-    """The engine tasks should use (created from the environment on first use)."""
-    global _current
-    if _current is None:
-        _current = ServerEngine(
-            os.environ.get("HEPHAESTUS_LLM_URL", DEFAULT_URL),
-            float(os.environ.get("HEPHAESTUS_LLM_TIMEOUT", DEFAULT_TIMEOUT)),
-        )
-    return _current
+    """The engine tasks should use: tier A, or tier B inside `use_tier("B")`."""
+    engine = _engine_for(_tier.get())
+    if engine is None:
+        raise EngineError("tier B is not configured")
+    return engine
 
 
-def set_engine(engine: Optional[Engine]) -> None:
-    """Use `engine` from now on (None goes back to the default). For tests."""
-    global _current
-    _current = engine
+def has_tier_b() -> bool:
+    """Is a second, bigger model configured for retries?"""
+    return _engine_for(TIER_B) is not None
+
+
+@contextlib.contextmanager
+def use_tier(tier: str) -> Iterator[None]:
+    """Run the enclosed code against tier "A" or "B"."""
+    if tier not in (TIER_A, TIER_B):
+        raise ValueError("tier must be 'A' or 'B'")
+    token = _tier.set(tier)
+    try:
+        yield
+    finally:
+        _tier.reset(token)
+
+
+def routing_identity() -> str:
+    """The models that may answer a job, for the cache key ("" if unknown).
+
+    A result can come from either tier, so the key names both: results made
+    under one pair of models are never served under another.
+    """
+    with use_tier(TIER_A):
+        a = get_engine().identity()
+    if not a:
+        return ""
+    if not has_tier_b():
+        return a
+    with use_tier(TIER_B):
+        b = get_engine().identity()
+    return f"{a}>{b}" if b else ""
+
+
+def set_engine(engine: Optional[Engine], tier: str = TIER_A) -> None:
+    """Use `engine` for `tier` from now on. `set_engine(None)` forgets every
+    engine and goes back to the environment (tier B off unless configured).
+    For tests."""
+    if engine is None:
+        _engines.clear()
+    else:
+        _engines[tier] = engine
 
 
 def main(argv: Optional[List[str]] = None) -> int:

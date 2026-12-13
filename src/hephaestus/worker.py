@@ -6,6 +6,11 @@ There must only ever be one worker process. If it stops in the middle of a
 job (crash, Android killing Termux, Ctrl+C), that job is picked up again the
 next time the worker starts.
 
+Two models (optional): every job is tried on the small model first. If its
+result fails the task's own checks and a bigger model is configured, the job is
+parked and retried on the bigger model only when no queued jobs are left, so
+the two models are not swapped in and out for each job.
+
 Logs contain job ids, program, task and status only, never the input text.
 """
 
@@ -17,7 +22,7 @@ import os
 import sqlite3
 import sys
 import time
-from typing import List, Optional
+from typing import Any, List, Optional
 
 from hephaestus import cache, engine, jobs, tasks
 
@@ -26,8 +31,24 @@ log = logging.getLogger("hephaestus.worker")
 PURGE_EVERY = 3600.0  # seconds between cleanups (expired cache, old job text)
 
 
-def _execute(conn: sqlite3.Connection, job: jobs.Job) -> None:
-    """Run one claimed job and record its outcome. Never raises for a bad task."""
+def _route(result: Any, tier: str, escalated: bool, ok: bool, note: str = "") -> Any:
+    """Record in the result which model answered and whether it passed checks."""
+    if isinstance(result, dict):
+        route = {"tier": tier, "escalated": escalated, "ok": ok}
+        if note:
+            route["note"] = note
+        result = {**result, "route": route}
+    return result
+
+
+def _execute(conn: sqlite3.Connection, job: jobs.Job, tier: str = "A") -> None:
+    """Run one claimed job and record its outcome. Never raises for a bad task.
+
+    Tier "A" is the normal path. If the result fails the task's check and a
+    bigger model (tier "B") is configured, the job is parked, not finished; the
+    worker retries it on tier B when the queue is empty (`run_escalation`).
+    A job claimed from the parked state runs on tier B and always finishes.
+    """
     task = tasks.get(job.task)
     if task is None:
         jobs.fail(conn, job.id, f"unknown task: {job.task}")
@@ -35,10 +56,11 @@ def _execute(conn: sqlite3.Connection, job: jobs.Job) -> None:
 
     use_cache = not job.no_cache and task.ttl_seconds > 0
     key = ""
+    model = ""
     if use_cache:
-        # A result depends on the model that made it: include the model in the
-        # key, and do not use the cache at all if the model is unknown.
-        model = engine.get_engine().identity() if task.model else ""
+        # A result depends on the models that may answer: they are part of the
+        # key, and the cache is not used at all if a model is unknown.
+        model = engine.routing_identity() if task.model else ""
         use_cache = bool(model) or not task.model
     if use_cache:
         key = cache.make_key(
@@ -49,18 +71,45 @@ def _execute(conn: sqlite3.Connection, job: jobs.Job) -> None:
             jobs.finish(conn, job.id, value, cache_hit=True)
             return
 
+    parked = job.result if tier == engine.TIER_B else None
     try:
-        result = task.func(job.input, job.params)
+        with engine.use_tier(tier):
+            result = task.func(job.input, job.params)
     except Exception as exc:  # a failing task must never stop the worker
+        if parked is not None:  # the bigger model failed: keep the first answer
+            note = f"escalation failed ({type(exc).__name__}); first answer kept"
+            result = _route(parked, engine.TIER_A, False, False, note)
+            jobs.finish(conn, job.id, result)
+            return
         jobs.fail(conn, job.id, f"{type(exc).__name__}: {exc}")
         return
+
+    if task.model and task.check is not None:
+        ok = bool(task.check(result))
+        if not ok and tier == engine.TIER_A and engine.has_tier_b():
+            try:
+                jobs.park(conn, job.id, result)
+            except (TypeError, ValueError) as exc:
+                jobs.fail(conn, job.id, f"result is not JSON-serialisable: {exc}")
+            return
+        result = _route(result, tier, tier == engine.TIER_B, ok)
     try:
         jobs.finish(conn, job.id, result)
     except (TypeError, ValueError) as exc:
         jobs.fail(conn, job.id, f"result is not JSON-serialisable: {exc}")
         return
-    if use_cache:  # only successful results are ever cached
+    if use_cache:  # only finished, successful results are ever cached
         cache.put(conn, key, job.task, result, task.ttl_seconds)
+
+
+def _log(job: jobs.Job, conn: sqlite3.Connection, started: float, tag: str) -> None:
+    final = jobs.get(conn, job.id)
+    log.info(
+        "job %s [%s/%s] %s%s%s in %.2fs",
+        job.id, job.program, job.task, final.status if final else "?",
+        " (cached)" if final and final.cache_hit else "", tag,
+        time.monotonic() - started,
+    )
 
 
 def run_one(conn: sqlite3.Connection) -> bool:
@@ -70,13 +119,18 @@ def run_one(conn: sqlite3.Connection) -> bool:
         return False
     started = time.monotonic()
     _execute(conn, job)
-    final = jobs.get(conn, job.id)
-    log.info(
-        "job %s [%s/%s] %s%s in %.2fs",
-        job.id, job.program, job.task, final.status if final else "?",
-        " (cached)" if final and final.cache_hit else "",
-        time.monotonic() - started,
-    )
+    _log(job, conn, started, "")
+    return True
+
+
+def run_escalation(conn: sqlite3.Connection) -> bool:
+    """Retry one parked job on the bigger model. False if none is parked."""
+    job = jobs.claim_escalation(conn)
+    if job is None:
+        return False
+    started = time.monotonic()
+    _execute(conn, job, tier=engine.TIER_B)
+    _log(job, conn, started, " [tier B]")
     return True
 
 
@@ -113,7 +167,7 @@ def run(
             if time.monotonic() - last_purge >= PURGE_EVERY:
                 _purge(conn, retention_days)
                 last_purge = time.monotonic()
-            if run_one(conn):
+            if run_one(conn) or run_escalation(conn):
                 processed += 1
                 continue
             if stop_when_idle:
