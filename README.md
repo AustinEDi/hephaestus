@@ -135,7 +135,33 @@ reported with a reason (never guessed). Each accepted field carries `start`
 and `end` positions in the original text as evidence. `complete` is False if a
 required field is missing, which is what later routing uses to try a bigger
 model. Results are cached for 30 days; use `no_cache=True` for sensitive
-documents. After changing the model, clear the cache or bump the task version.
+documents. The model name is part of the cache key, so changing the model never serves old results.
+
+## Reading tasks (step 8)
+
+Each one lets the model propose and plain code check, as `extract` does.
+
+- `classify` params `labels` (list, or {name: help text}). The label must be
+  yours and the model must quote words from the text that justify it; the quote
+  is checked. Result `label`, `confident`, `evidence`, `truncated` (only the
+  first chunk is read), `reason`.
+- `summarize` params `max_bullets` (5), `focus`, `chunk_chars` (3000). Long
+  text is summarized in pieces, then combined. Every number in the summary is
+  checked against the source; ones that are not there are listed in
+  `unsupported_numbers`.
+- `ask_document` params `question` (required), `top_k` (2), `chunk_chars`
+  (1500). Passages are picked by keyword scoring, not by the model. `supported`
+  is True only if the model's quote is really in the document; `evidence` gives
+  its position.
+- `compare` takes two documents: `Client.submit_compare(a, b, params)`. With
+  `schema` or `fields` both documents are run through `extract` and the values
+  are compared by code (same / different / only_a / only_b). Without fields it
+  is a plain line diff with the numbers that appear on one side only;
+  `explain: true` adds a model-written summary of the diff, number-checked.
+
+Model tasks put the model's name (from `llama-server`) in the cache key, so a
+result made by the 0.8B model is never served after you switch to another
+model, and nothing is cached while the model is unknown.
 
 ## Retention
 
@@ -173,6 +199,7 @@ Queued and running jobs are never touched.
     src/hephaestus/redact.py   masks personal identifiers
     src/hephaestus/engine.py   the only code that talks to a model (llama-server)
     src/hephaestus/extract.py  field extraction with grounding and validation
+    src/hephaestus/reader.py   classify, summarize, ask_document, compare
     src/hephaestus/chunker.py  splits long text into exact-slice chunks
     src/hephaestus/find.py     locates dates, amounts, IDs, invoice numbers
     tests/                     pytest
@@ -185,8 +212,8 @@ Queued and running jobs are never touched.
 4. Chunker and regex finder (done)
 5. Job retention (done)
 6. Engine interface with one small model (done)
-7. `extract` with verifier and grounding check (this step)
-8. `summarize` with map-reduce, `classify`, `ask_document`, `compare`
+7. `extract` with verifier and grounding check (done)
+8. `classify`, `summarize`, `ask_document`, `compare` (this step)
 9. Two-tier routing and escalation
 10. Semantic cache, entity matcher, job-log chat
 11. Laptop profile

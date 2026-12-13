@@ -45,6 +45,22 @@ class Client:
             self._conn, self.program, task, text, params, priority, no_cache
         )
 
+    def submit_compare(
+        self,
+        text_a: str,
+        text_b: str,
+        params: Optional[Dict[str, Any]] = None,
+        priority: int = 0,
+        no_cache: bool = False,
+    ) -> int:
+        """Queue a `compare` job for two documents and return its id."""
+        from hephaestus import reader
+
+        return self.submit(
+            "compare", reader.join_for_compare(text_a, text_b), params,
+            priority, no_cache,
+        )
+
     def get(self, job_id: int) -> Optional[Job]:
         """The job as it is right now, or None if there is no such job."""
         return jobs.get(self._conn, job_id)

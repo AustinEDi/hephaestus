@@ -6,8 +6,8 @@ Each task has a version and a cache lifetime:
   - `ttl_days` is how long a result may be reused; 0 means never cache.
 
 Tasks so far: two dummy tasks (echo, count_words) and four real ones that need
-no model (normalize, redact, chunk, find), the diagnostic `prompt`, and the first
-model task, `extract`. The others (classify, summarize, ...) come in later steps.
+no model (normalize, redact, chunk, find), the diagnostic `prompt`, and the model
+tasks extract, classify, summarize, ask_document and compare.
 
 normalize, redact, chunk and find are registered with ttl_days=0: they are instant, so
 caching saves nothing, and their results contain client text that should not
@@ -19,7 +19,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional
 
-from hephaestus import chunker, engine, extract, find, normalize, redact
+from hephaestus import chunker, engine, extract, find, normalize, reader, redact
 
 TaskFunc = Callable[[str, Dict[str, Any]], Any]
 
@@ -32,13 +32,17 @@ class Task:
     func: TaskFunc
     version: int
     ttl_seconds: float  # 0 means results of this task are never cached
+    model: bool = False  # True: the result depends on which model answers
 
 
 _REGISTRY: Dict[str, Task] = {}
 
 
 def register(
-    name: str, version: int = 1, ttl_days: float = DEFAULT_TTL_DAYS
+    name: str,
+    version: int = 1,
+    ttl_days: float = DEFAULT_TTL_DAYS,
+    model: bool = False,
 ) -> Callable[[TaskFunc], TaskFunc]:
     """Decorator: make a function available as the task `name`."""
     if version < 1:
@@ -49,7 +53,7 @@ def register(
     def decorate(func: TaskFunc) -> TaskFunc:
         if name in _REGISTRY:
             raise ValueError(f"task already registered: {name}")
-        _REGISTRY[name] = Task(name, func, version, ttl_days * 86400)
+        _REGISTRY[name] = Task(name, func, version, ttl_days * 86400, model)
         return func
 
     return decorate
@@ -177,7 +181,7 @@ def prompt_task(text: str, params: Dict[str, Any]) -> Any:
     }
 
 
-@register("extract", version=1)
+@register("extract", version=1, model=True)
 def extract_task(text: str, params: Dict[str, Any]) -> Any:
     """Pull named fields out of a document and verify each one.
 
@@ -194,4 +198,75 @@ def extract_task(text: str, params: Dict[str, Any]) -> Any:
         extract.parse_fields(params),
         day_first=params.get("day_first", True),
         chunk_chars=params.get("chunk_chars", extract.DEFAULT_CHUNK_CHARS),
+    )
+
+
+@register("classify", version=1, model=True)
+def classify_task(text: str, params: Dict[str, Any]) -> Any:
+    """Choose one label for a document. params: labels (list or {name: help}).
+
+    Returns {"label", "confident", "evidence", "truncated", "reason"}; label is
+    None if the model said unknown. See reader.py.
+    """
+    return reader.classify(
+        text,
+        reader.parse_labels(params),
+        chunk_chars=params.get("chunk_chars", reader.DEFAULT_CHUNK_CHARS),
+    )
+
+
+@register("summarize", version=1, model=True)
+def summarize_task(text: str, params: Dict[str, Any]) -> Any:
+    """Summarize a document. params: max_bullets (5), focus, chunk_chars.
+
+    Returns {"summary", "bullets", "chunks", "model_calls",
+    "unsupported_numbers", "cut_off"}. See reader.py.
+    """
+    focus = params.get("focus")
+    if focus is not None and (not isinstance(focus, str) or len(focus) > 100):
+        raise ValueError("params.focus must be text of at most 100 characters")
+    return reader.summarize(
+        text,
+        max_bullets=reader.int_param(params, "max_bullets", 5, 1, 10),
+        focus=focus,
+        chunk_chars=reader.int_param(
+            params, "chunk_chars", reader.DEFAULT_CHUNK_CHARS, 500, 6000),
+    )
+
+
+@register("ask_document", version=1, model=True)
+def ask_document_task(text: str, params: Dict[str, Any]) -> Any:
+    """Answer a question about a document. params: question (required),
+    top_k (2), chunk_chars (1500).
+
+    Returns {"answer", "supported", "evidence", "reason", "passages",
+    "unsupported_numbers", "model_calls"}. See reader.py.
+    """
+    question = params.get("question")
+    if not isinstance(question, str) or not question.strip() or len(question) > 500:
+        raise ValueError("params.question is required (text, at most 500 characters)")
+    return reader.ask_document(
+        text,
+        question.strip(),
+        chunk_chars=reader.int_param(
+            params, "chunk_chars", reader.ASK_CHUNK_CHARS, 300, 3000),
+        top_k=reader.int_param(params, "top_k", 2, 1, 4),
+    )
+
+
+@register("compare", version=1, model=True)
+def compare_task(text: str, params: Dict[str, Any]) -> Any:
+    """Compare two documents. The input is reader.join_for_compare(a, b).
+
+    params: schema or fields (compare those fields), or nothing (line diff);
+    explain (False; adds a model-written summary of a line diff); day_first.
+    See reader.py.
+    """
+    fields = (extract.parse_fields(params)
+              if "schema" in params or "fields" in params else None)
+    return reader.compare(
+        text,
+        fields,
+        explain=bool(params.get("explain", False)),
+        day_first=params.get("day_first", True),
     )

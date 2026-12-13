@@ -19,7 +19,7 @@ import sys
 import time
 from typing import List, Optional
 
-from hephaestus import cache, jobs, tasks
+from hephaestus import cache, engine, jobs, tasks
 
 log = logging.getLogger("hephaestus.worker")
 
@@ -36,7 +36,14 @@ def _execute(conn: sqlite3.Connection, job: jobs.Job) -> None:
     use_cache = not job.no_cache and task.ttl_seconds > 0
     key = ""
     if use_cache:
-        key = cache.make_key(job.task, task.version, job.params, job.input)
+        # A result depends on the model that made it: include the model in the
+        # key, and do not use the cache at all if the model is unknown.
+        model = engine.get_engine().identity() if task.model else ""
+        use_cache = bool(model) or not task.model
+    if use_cache:
+        key = cache.make_key(
+            job.task, task.version, job.params, job.input, model
+        )
         hit, value = cache.get(conn, key)
         if hit:
             jobs.finish(conn, job.id, value, cache_hit=True)

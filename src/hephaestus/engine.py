@@ -80,6 +80,11 @@ class Engine:
     def healthy(self) -> bool:
         raise NotImplementedError
 
+    def identity(self) -> str:
+        """Which model answers ("" if unknown). Part of every model task's
+        cache key, so results made by one model are never served for another."""
+        return ""
+
 
 class ServerEngine(Engine):
     """A llama.cpp `llama-server` reached through its OpenAI-style HTTP API."""
@@ -119,6 +124,13 @@ class ServerEngine(Engine):
         except EngineError:
             return False
         return reply.get("status", "ok") == "ok"
+
+    def identity(self) -> str:
+        try:
+            reply = self._call("/v1/models", None, timeout=5)
+            return str(reply["data"][0]["id"])
+        except (EngineError, KeyError, IndexError, TypeError):
+            return ""
 
     def complete(
         self,
@@ -200,6 +212,9 @@ class FakeEngine(Engine):
     def healthy(self) -> bool:
         return True
 
+    def identity(self) -> str:
+        return "fake"
+
 
 _current: Optional[Engine] = None
 
@@ -243,14 +258,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     except EngineError as exc:
         print(f"FAILED: {exc}")
         return 1
-    cores = (len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity")
-             else os.cpu_count())
     speed = result.tokens_out / result.seconds if result.seconds else 0.0
     print(f"OK: answered {result.text!r} in {result.seconds:.1f}s "
           f"({result.tokens_in} tokens in, {result.tokens_out} out, "
           f"{speed:.1f} tokens/s)")
-    print(f"CPU cores available here: {cores}. Start llama-server with "
-          f"-t {cores}; more threads than cores makes it extremely slow.")
     return 0
 
 

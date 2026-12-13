@@ -138,7 +138,7 @@ def _validate(kind: str, raw: str, day_first: bool) -> Optional[str]:
     raise ValueError(f"unknown kind {kind!r}")
 
 
-def _literal_span(text: str, raw: str) -> Optional[Tuple[int, int]]:
+def literal_span(text: str, raw: str) -> Optional[Tuple[int, int]]:
     """Where `raw` occurs in text (whitespace and case may differ)."""
     words = raw.split()
     if not words:
@@ -152,7 +152,7 @@ def _ground(
     text: str, raw: str, kind: str, day_first: bool
 ) -> Optional[Tuple[int, int]]:
     """Position of the value in the text, or None if it is not there."""
-    span = _literal_span(text, raw)
+    span = literal_span(text, raw)
     if span:
         return span
     if kind in find.KINDS:  # model gave a cleaned form; look for the original
@@ -188,15 +188,20 @@ def _prompt(fields: Sequence[FieldSpec], chunk: str) -> str:
     )
 
 
-def _ask(
-    fields: Sequence[FieldSpec], chunk: str, max_tokens: int
+def ask_json(
+    prompt: str, system: str, schema: Dict[str, Any], max_tokens: int
 ) -> Optional[Dict[str, Any]]:
+    """Ask the model for one JSON object shaped by `schema`.
+
+    Returns the object, or None if the reply was cut off or is not a JSON
+    object. Shared by every model task, so the failure case is handled once.
+    """
     done = engine.get_engine().complete(
-        _prompt(fields, chunk),
-        system=SYSTEM,
+        prompt,
+        system=system,
         max_tokens=max_tokens,
         temperature=0.0,
-        json_schema=_schema(fields),
+        json_schema=schema,
     )
     if not done.finished:
         return None
@@ -205,6 +210,12 @@ def _ask(
     except ValueError:
         return None
     return data if isinstance(data, dict) else None
+
+
+def _ask(
+    fields: Sequence[FieldSpec], chunk: str, max_tokens: int
+) -> Optional[Dict[str, Any]]:
+    return ask_json(_prompt(fields, chunk), SYSTEM, _schema(fields), max_tokens)
 
 
 def extract(
