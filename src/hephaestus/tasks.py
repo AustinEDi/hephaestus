@@ -6,8 +6,8 @@ Each task has a version and a cache lifetime:
   - `ttl_days` is how long a result may be reused; 0 means never cache.
 
 Tasks so far: two dummy tasks (echo, count_words) and four real ones that need
-no model (normalize, redact, chunk, find). The model-based tasks (extract,
-classify, ...) are registered here in later steps.
+no model (normalize, redact, chunk, find), the diagnostic `prompt`, and the first
+model task, `extract`. The others (classify, summarize, ...) come in later steps.
 
 normalize, redact, chunk and find are registered with ttl_days=0: they are instant, so
 caching saves nothing, and their results contain client text that should not
@@ -19,7 +19,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional
 
-from hephaestus import chunker, engine, find, normalize, redact
+from hephaestus import chunker, engine, extract, find, normalize, redact
 
 TaskFunc = Callable[[str, Dict[str, Any]], Any]
 
@@ -175,3 +175,23 @@ def prompt_task(text: str, params: Dict[str, Any]) -> Any:
         "seconds": round(done.seconds, 2),
         "finished": done.finished,
     }
+
+
+@register("extract", version=1)
+def extract_task(text: str, params: Dict[str, Any]) -> Any:
+    """Pull named fields out of a document and verify each one.
+
+    params: schema ("invoice" or "quote") or fields (list of names or
+    {name, kind, description, required}); day_first (True); chunk_chars (3000).
+    Returns {"fields": {name: {value, text, start, end, ok, reason}},
+    "missing", "complete", "chunks", "model_calls"}. See extract.py.
+
+    Results are cached like other model tasks (30 days); submit with
+    no_cache=True for sensitive documents.
+    """
+    return extract.extract(
+        text,
+        extract.parse_fields(params),
+        day_first=params.get("day_first", True),
+        chunk_chars=params.get("chunk_chars", extract.DEFAULT_CHUNK_CHARS),
+    )

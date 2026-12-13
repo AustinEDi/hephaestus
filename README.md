@@ -105,6 +105,38 @@ Settings: `HEPHAESTUS_LLM_URL` (default `http://127.0.0.1:8080`) and
 straight to the model; it is a diagnostic, not a product task. Model answers
 have any `<think>` block removed. Prompts and answers are never logged.
 
+### Slow server? Check the CPU cores
+
+Android can limit Termux to a few CPU cores (a Redmi 13 gave it only 2). If
+`llama-server` runs with more threads than cores it becomes about 200 times
+slower (0.05 instead of 10 tokens/s). Start it with the number of cores you
+actually have, and restart it if that number changes:
+
+    llama-server -m <model.gguf> -np 1 -c 2048 -t $(nproc) \
+        --host 127.0.0.1 --port 8080
+
+`hephaestus-check` prints the core count. Set Termux battery use to "No
+restrictions" and keep `termux-wake-lock` on.
+
+## Extract (step 7)
+
+`extract` pulls named fields out of a document and checks every answer:
+
+    c.submit("extract", text, {"schema": "invoice"})
+    c.submit("extract", text, {"fields": [
+        "customer_name",
+        {"name": "due_date", "kind": "date", "required": True},
+    ]})
+
+Schemas: `invoice`, `quote`. Kinds: text, date, amount, email, phone, sa_id,
+vat, invoice_no. The model must copy each value from the document; a value
+that is not in the text, or that fails its kind's validation, is rejected and
+reported with a reason (never guessed). Each accepted field carries `start`
+and `end` positions in the original text as evidence. `complete` is False if a
+required field is missing, which is what later routing uses to try a bigger
+model. Results are cached for 30 days; use `no_cache=True` for sensitive
+documents. After changing the model, clear the cache or bump the task version.
+
 ## Retention
 
 Finished jobs (done or failed) older than 90 days have their `input` and
@@ -140,6 +172,7 @@ Queued and running jobs are never touched.
     src/hephaestus/normalize.py amounts, dates, phones, IDs, VAT, company keys
     src/hephaestus/redact.py   masks personal identifiers
     src/hephaestus/engine.py   the only code that talks to a model (llama-server)
+    src/hephaestus/extract.py  field extraction with grounding and validation
     src/hephaestus/chunker.py  splits long text into exact-slice chunks
     src/hephaestus/find.py     locates dates, amounts, IDs, invoice numbers
     tests/                     pytest
@@ -151,8 +184,8 @@ Queued and running jobs are never touched.
 3. Normalizer and redactor (done)
 4. Chunker and regex finder (done)
 5. Job retention (done)
-6. Engine interface with one small model (this step)
-7. `extract` with verifier and grounding check
+6. Engine interface with one small model (done)
+7. `extract` with verifier and grounding check (this step)
 8. `summarize` with map-reduce, `classify`, `ask_document`, `compare`
 9. Two-tier routing and escalation
 10. Semantic cache, entity matcher, job-log chat

@@ -243,10 +243,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     except EngineError as exc:
         print(f"FAILED: {exc}")
         return 1
+    cores = (len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity")
+             else os.cpu_count())
     speed = result.tokens_out / result.seconds if result.seconds else 0.0
     print(f"OK: answered {result.text!r} in {result.seconds:.1f}s "
           f"({result.tokens_in} tokens in, {result.tokens_out} out, "
           f"{speed:.1f} tokens/s)")
+    print(f"CPU cores available here: {cores}. Start llama-server with "
+          f"-t {cores}; more threads than cores makes it extremely slow.")
     return 0
 
 
