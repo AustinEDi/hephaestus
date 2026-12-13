@@ -82,6 +82,19 @@ result is returned and the task does not run (`job.cache_hit` is True).
 
 Both are never cached and never log input text.
 
+## Retention
+
+Finished jobs (done or failed) older than 90 days have their `input` and
+`result` blanked and `scrubbed_at` set. The record stays (id, program, task,
+params, status, error, times, cache_hit) so stats and the audit trail survive.
+Queued and running jobs are never touched.
+
+- Change it with `hephaestus-worker --retention-days N` or the
+  `HEPHAESTUS_RETENTION_DAYS` environment variable; `0` keeps everything.
+- Runs when the worker starts and then hourly.
+- SQLite `secure_delete` is on, so blanked text is overwritten in the file.
+- Use `no_cache=True` for sensitive jobs so no copy sits in the cache either.
+
 ## How it behaves
 
 - **One SQLite file**, default `~/.hephaestus/hephaestus.db` (override with the
@@ -112,10 +125,11 @@ Both are never cached and never log input text.
 1. Queue, client library, worker with dummy tasks (done)
 2. Exact cache with expiry (done)
 3. Normalizer and redactor (done)
-4. Chunker and regex finder (this step)
-5. Engine interface with one small model
-6. `extract` with verifier and grounding check
-7. `summarize` with map-reduce, `classify`, `ask_document`, `compare`
-8. Two-tier routing and escalation
-9. Semantic cache, entity matcher, job-log chat
-10. Laptop profile
+4. Chunker and regex finder (done)
+5. Job retention (this step)
+6. Engine interface with one small model
+7. `extract` with verifier and grounding check
+8. `summarize` with map-reduce, `classify`, `ask_document`, `compare`
+9. Two-tier routing and escalation
+10. Semantic cache, entity matcher, job-log chat
+11. Laptop profile

@@ -30,7 +30,10 @@ FAILED = "failed"
 # many times, so a job that crashes the worker cannot loop forever.
 MAX_ATTEMPTS = 3
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
+
+# Finished jobs keep their text this long; see scrub_old.
+DEFAULT_RETENTION_DAYS = 90
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS jobs (
@@ -49,7 +52,8 @@ CREATE TABLE IF NOT EXISTS jobs (
     cache_hit   INTEGER NOT NULL DEFAULT 0,
     created_at  REAL    NOT NULL,
     started_at  REAL,
-    finished_at REAL
+    finished_at REAL,
+    scrubbed_at REAL
 );
 CREATE INDEX IF NOT EXISTS jobs_pick ON jobs (status, program, priority, id);
 
@@ -98,6 +102,7 @@ class Job:
     finished_at: Optional[float]
     no_cache: bool
     cache_hit: bool
+    scrubbed: bool = False  # input and result were blanked (retention)
 
 
 def default_db_path() -> Path:
@@ -119,6 +124,8 @@ def connect(path: Optional[os.PathLike] = None) -> sqlite3.Connection:
     conn = sqlite3.connect(db_path, timeout=30, isolation_level=None)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
+    # Overwrite deleted content on disk, so scrubbed text is really gone.
+    conn.execute("PRAGMA secure_delete=ON")
     _ensure_schema(conn)
     return conn
 
@@ -133,6 +140,8 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
     conn.executescript(_SCHEMA)  # a fresh database gets the newest shape
     if version == 1:
         _migrate_1_to_2(conn)
+    if version < 3:
+        _migrate_2_to_3(conn)
     if version < SCHEMA_VERSION:
         conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
@@ -145,6 +154,13 @@ def _migrate_1_to_2(conn: sqlite3.Connection) -> None:
             conn.execute(
                 f"ALTER TABLE jobs ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0"
             )
+
+
+def _migrate_2_to_3(conn: sqlite3.Connection) -> None:
+    """Step 5 added jobs.scrubbed_at (when a job's text was blanked)."""
+    existing = {row["name"] for row in conn.execute("PRAGMA table_info(jobs)")}
+    if "scrubbed_at" not in existing:
+        conn.execute("ALTER TABLE jobs ADD COLUMN scrubbed_at REAL")
 
 
 @contextmanager
@@ -176,6 +192,7 @@ def _to_job(row: sqlite3.Row) -> Job:
         finished_at=row["finished_at"],
         no_cache=bool(row["no_cache"]),
         cache_hit=bool(row["cache_hit"]),
+        scrubbed=row["scrubbed_at"] is not None,
     )
 
 
@@ -290,3 +307,24 @@ def counts(conn: sqlite3.Connection) -> Dict[str, int]:
     for row in rows:
         out[row["status"]] = row["n"]
     return out
+
+
+def scrub_old(conn: sqlite3.Connection, days: float = DEFAULT_RETENTION_DAYS) -> int:
+    """Blank the input and result of finished jobs older than `days` days.
+
+    The record itself stays (id, program, task, params, status, error, times,
+    cache_hit) so the audit trail and stats survive; only the client text goes.
+    Queued and running jobs are never touched. days <= 0 does nothing (keep
+    everything). Returns how many jobs were scrubbed.
+    """
+    if days <= 0:
+        return 0
+    now = time.time()
+    with _write(conn):
+        cur = conn.execute(
+            "UPDATE jobs SET input = '', result = NULL, scrubbed_at = ?"
+            " WHERE status IN (?, ?) AND scrubbed_at IS NULL"
+            " AND finished_at IS NOT NULL AND finished_at < ?",
+            (now, DONE, FAILED, now - days * 86400),
+        )
+        return cur.rowcount
