@@ -19,7 +19,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional
 
-from hephaestus import chunker, find, normalize, redact
+from hephaestus import chunker, engine, find, normalize, redact
 
 TaskFunc = Callable[[str, Dict[str, Any]], Any]
 
@@ -150,4 +150,28 @@ def find_task(text: str, params: Dict[str, Any]) -> Any:
             for m in matches
         ],
         "counts": counts,
+    }
+
+
+@register("prompt", ttl_days=0)
+def prompt_task(text: str, params: Dict[str, Any]) -> Any:
+    """Send the text to the model as it is. A test and diagnostic task.
+
+    params: system, max_tokens (256), temperature (0.0).
+    Returns {"text", "tokens_in", "tokens_out", "seconds", "finished"}.
+    Real model tasks (extract, summarize, ...) come in later steps and add
+    their own prompts, checks and caching.
+    """
+    done = engine.get_engine().complete(
+        text,
+        system=params.get("system"),
+        max_tokens=params.get("max_tokens", 256),
+        temperature=params.get("temperature", 0.0),
+    )
+    return {
+        "text": done.text,
+        "tokens_in": done.tokens_in,
+        "tokens_out": done.tokens_out,
+        "seconds": round(done.seconds, 2),
+        "finished": done.finished,
     }

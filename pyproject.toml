@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "hephaestus"
-version = "0.5.0"
+version = "0.6.0"
 description = "Local LLM job service: a queue, a worker and task pipelines for small models."
 readme = "README.md"
 requires-python = ">=3.9"
@@ -15,6 +15,7 @@ dev = ["pytest", "ruff"]
 
 [project.scripts]
 hephaestus-worker = "hephaestus.worker:main"
+hephaestus-check = "hephaestus.engine:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

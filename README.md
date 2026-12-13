@@ -82,6 +82,29 @@ result is returned and the task does not run (`job.cache_hit` is True).
 
 Both are never cached and never log input text.
 
+## The model (step 6)
+
+Hephaestus does not load a model itself. It talks to a local `llama-server`
+(llama.cpp) on `127.0.0.1:8080`, one model at a time. Tasks only ever call
+`engine.get_engine().complete(...)`, so the model can be swapped freely.
+
+Setup on the phone (Termux, outside the Debian proot; the proot shares the
+phone's localhost, so Hephaestus in Debian can reach it):
+
+    pkg update && pkg install llama-cpp
+    llama-server -hf unsloth/Qwen3.5-0.8B-GGUF:Q4_K_M -c 4096 \
+        --host 127.0.0.1 --port 8080
+
+The first start downloads the model (about 0.5 GB); later starts reuse it.
+Wait for "server is listening", then in the Debian session:
+
+    hephaestus-check          # prints OK and the speed in tokens per second
+
+Settings: `HEPHAESTUS_LLM_URL` (default `http://127.0.0.1:8080`) and
+`HEPHAESTUS_LLM_TIMEOUT` (seconds, default 300). The `prompt` task sends text
+straight to the model; it is a diagnostic, not a product task. Model answers
+have any `<think>` block removed. Prompts and answers are never logged.
+
 ## Retention
 
 Finished jobs (done or failed) older than 90 days have their `input` and
@@ -116,6 +139,7 @@ Queued and running jobs are never touched.
     src/hephaestus/patterns.py shared regexes and checksums (Luhn, SA ID)
     src/hephaestus/normalize.py amounts, dates, phones, IDs, VAT, company keys
     src/hephaestus/redact.py   masks personal identifiers
+    src/hephaestus/engine.py   the only code that talks to a model (llama-server)
     src/hephaestus/chunker.py  splits long text into exact-slice chunks
     src/hephaestus/find.py     locates dates, amounts, IDs, invoice numbers
     tests/                     pytest
@@ -126,8 +150,8 @@ Queued and running jobs are never touched.
 2. Exact cache with expiry (done)
 3. Normalizer and redactor (done)
 4. Chunker and regex finder (done)
-5. Job retention (this step)
-6. Engine interface with one small model
+5. Job retention (done)
+6. Engine interface with one small model (this step)
 7. `extract` with verifier and grounding check
 8. `summarize` with map-reduce, `classify`, `ask_document`, `compare`
 9. Two-tier routing and escalation
