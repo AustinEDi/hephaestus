@@ -1,4 +1,4 @@
-"""The normalize and redact tasks, run through the real queue and worker."""
+"""The built-in no-model tasks, run through the real queue and worker."""
 
 import json
 
@@ -76,3 +76,27 @@ def test_these_tasks_are_never_cached(db_path):
     assert cache.stats(conn)["entries"] == 0
     assert [jobs.get(conn, i).cache_hit for i in range(1, 5)] == [False] * 4
     conn.close()
+
+
+def test_chunk_task(db_path):
+    text = "Para one.\n\n" + "word " * 60
+    result = run(db_path, "chunk", text, {"max_chars": 100}).result
+    assert result["count"] == len(result["chunks"]) >= 2
+    assert result["chunks"][0]["approx_tokens"] >= 1
+
+
+def test_chunk_task_bad_params_fail(db_path):
+    job = run(db_path, "chunk", "text " * 50, {"max_chars": 5})
+    assert job.status == jobs.FAILED
+
+
+def test_find_task(db_path):
+    job = run(db_path, "find", "Total R10.00 on 2026-11-03", {"kinds": ["amount"]})
+    assert job.result["counts"] == {"amount": 1}
+    assert job.result["matches"][0]["value"] == "10.00"
+
+
+def test_chunk_and_find_are_never_cached(db_path):
+    run(db_path, "chunk", "hello " * 30)
+    run(db_path, "find", "R10.00")
+    assert cache.stats(jobs.connect(db_path))["entries"] == 0

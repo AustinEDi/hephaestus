@@ -5,12 +5,12 @@ Each task has a version and a cache lifetime:
     cached by the old version are never reused;
   - `ttl_days` is how long a result may be reused; 0 means never cache.
 
-Tasks so far: two dummy tasks (echo, count_words) and two real ones that need
-no model (normalize, redact). The model-based tasks (extract, classify, ...)
-are registered here in later steps.
+Tasks so far: two dummy tasks (echo, count_words) and four real ones that need
+no model (normalize, redact, chunk, find). The model-based tasks (extract,
+classify, ...) are registered here in later steps.
 
-normalize and redact are registered with ttl_days=0: they are instant, so
-caching saves nothing, and redact results contain client text that should not
+normalize, redact, chunk and find are registered with ttl_days=0: they are instant, so
+caching saves nothing, and their results contain client text that should not
 be kept in the cache.
 """
 
@@ -19,7 +19,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional
 
-from hephaestus import normalize, redact
+from hephaestus import chunker, find, normalize, redact
 
 TaskFunc = Callable[[str, Dict[str, Any]], Any]
 
@@ -100,3 +100,54 @@ def redact_task(text: str, params: Dict[str, Any]) -> Any:
     """
     result = redact.redact(text, params.get("kinds"))
     return {"text": result.text, "counts": result.counts}
+
+
+@register("chunk", ttl_days=0)
+def chunk_task(text: str, params: Dict[str, Any]) -> Any:
+    """Split text into chunks. params: max_chars (4000), overlap_chars (0).
+
+    Returns {"chunks": [{"index", "start", "end", "text", "approx_tokens"}],
+    "count"}.
+    """
+    chunks = chunker.chunk_text(
+        text,
+        max_chars=params.get("max_chars", 4000),
+        overlap_chars=params.get("overlap_chars", 0),
+    )
+    return {
+        "chunks": [
+            {
+                "index": c.index,
+                "start": c.start,
+                "end": c.end,
+                "text": c.text,
+                "approx_tokens": chunker.approx_tokens(c.text),
+            }
+            for c in chunks
+        ],
+        "count": len(chunks),
+    }
+
+
+@register("find", ttl_days=0)
+def find_task(text: str, params: Dict[str, Any]) -> Any:
+    """Locate dates, amounts, emails, phones, IDs, VAT and invoice numbers.
+
+    params: kinds (optional list), day_first (dates, default True).
+    Returns {"matches": [{"kind", "text", "start", "end", "value"}],
+    "counts": {kind: number found}}.
+    """
+    matches = find.find(
+        text, kinds=params.get("kinds"), day_first=params.get("day_first", True)
+    )
+    counts: Dict[str, int] = {}
+    for m in matches:
+        counts[m.kind] = counts.get(m.kind, 0) + 1
+    return {
+        "matches": [
+            {"kind": m.kind, "text": m.text, "start": m.start, "end": m.end,
+             "value": m.value}
+            for m in matches
+        ],
+        "counts": counts,
+    }

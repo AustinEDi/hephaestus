@@ -71,6 +71,17 @@ result is returned and the task does not run (`job.cache_hit` is True).
   `hep.submit(..., no_cache=True)` for sensitive content so even the result is
   not kept.
 
+## Chunking and finding (no model)
+
+- `chunk`: params `max_chars` (4000), `overlap_chars` (0). Cuts at paragraph,
+  line, sentence or word boundaries; every chunk is an exact slice
+  (`text == original[start:end]`).
+- `find`: params `kinds` (date, amount, email, phone, sa_id, vat, invoice_no)
+  and `day_first`. Returns candidates with positions and a normalized `value`;
+  it never decides which candidate is the right one.
+
+Both are never cached and never log input text.
+
 ## How it behaves
 
 - **One SQLite file**, default `~/.hephaestus/hephaestus.db` (override with the
@@ -92,14 +103,16 @@ result is returned and the task does not run (`job.cache_hit` is True).
     src/hephaestus/patterns.py shared regexes and checksums (Luhn, SA ID)
     src/hephaestus/normalize.py amounts, dates, phones, IDs, VAT, company keys
     src/hephaestus/redact.py   masks personal identifiers
+    src/hephaestus/chunker.py  splits long text into exact-slice chunks
+    src/hephaestus/find.py     locates dates, amounts, IDs, invoice numbers
     tests/                     pytest
 
 ## Build steps
 
 1. Queue, client library, worker with dummy tasks (done)
 2. Exact cache with expiry (done)
-3. Normalizer and redactor (this step)
-4. Chunker and regex finder
+3. Normalizer and redactor (done)
+4. Chunker and regex finder (this step)
 5. Engine interface with one small model
 6. `extract` with verifier and grounding check
 7. `summarize` with map-reduce, `classify`, `ask_document`, `compare`
