@@ -208,6 +208,43 @@ Termux:
 The model name is part of the cache key: change the preset name when you change
 the file behind it.
 
+## Semantic cache, entity matcher, job-log chat (step 10)
+
+**Embedder (off by default).** A 37 MB model turns text into a vector so that
+near-identical documents can be recognised. Run it as its own tiny server in
+Termux (separate from the language models, so `--models-max 1` never evicts
+them), then tell the worker where it is:
+
+    llama-server -hf ggml-org/bge-small-en-v1.5-Q8_0-GGUF:Q8_0 --embeddings \
+        --pooling cls -c 512 -ub 512 -np 1 -t 1 --host 127.0.0.1 --port 8082
+    export HEPHAESTUS_EMBED_URL=http://127.0.0.1:8082
+
+Without `HEPHAESTUS_EMBED_URL` nothing below uses a model.
+
+**Semantic cache.** `extract` and `classify` results are stored with the
+document's vector. A new document reuses a stored result only if all of these
+hold: same task, version, params, models and embedder; the same sequence of
+digits (so R4 310,55 never matches R4 310,56); cosine similarity >= 0.97
+(`HEPHAESTUS_SEMANTIC_THRESHOLD`); length within 25%; and the task's own
+re-check passes on the new text (every extracted value must still be found in
+it, positions are updated). Only results that passed their checks are stored.
+A reused result carries `"reused": {"similarity": ..., "entry": id}` and the
+job is flagged `cache_hit`. `no_cache=True` skips it.
+
+**Entity matcher.** Task `entity_match` (params `kind` = company, `top`,
+`register`). Returns `decision` match / possible / new plus scored candidates.
+It never merges anything: `register: true` only adds the name when it is new.
+
+**Job-log chat.** `hephaestus-chat` (read-only database connection):
+
+    queue | failed [today] | jobs <program> [N] | job N [full] | why N
+    stats | entities [kind] | ask: <question> | help | quit
+
+`why N` explains a job from its stored record. `ask:` runs a normal
+`ask_document` job over one metadata line per job (never client text) and cites
+job numbers; an answer with no supporting line is marked unverified. It needs
+the worker running. `hephaestus-chat -c "stats"` runs one command and exits.
+
 ## Retention
 
 Finished jobs (done or failed) older than 90 days have their `input` and
@@ -247,6 +284,10 @@ Queued and running jobs are never touched.
     src/hephaestus/reader.py   classify, summarize, ask_document, compare
     src/hephaestus/chunker.py  splits long text into exact-slice chunks
     src/hephaestus/find.py     locates dates, amounts, IDs, invoice numbers
+    src/hephaestus/embed.py    optional embedder client (vectors)
+    src/hephaestus/semcache.py near-duplicate result reuse, with safety gates
+    src/hephaestus/entities.py entity registry and matcher
+    src/hephaestus/chat.py     job-log chat (hephaestus-chat)
     tests/                     pytest
 
 ## Build steps
@@ -259,6 +300,6 @@ Queued and running jobs are never touched.
 6. Engine interface with one small model (done)
 7. `extract` with verifier and grounding check (done)
 8. `classify`, `summarize`, `ask_document`, `compare` (done)
-9. Two-tier routing and escalation (this step)
-10. Semantic cache, entity matcher, job-log chat
+9. Two-tier routing and escalation (done)
+10. Semantic cache, entity matcher, job-log chat (this step)
 11. Laptop profile

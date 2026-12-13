@@ -24,7 +24,7 @@ import sys
 import time
 from typing import Any, List, Optional
 
-from hephaestus import cache, engine, jobs, tasks
+from hephaestus import cache, embed, engine, jobs, semcache, tasks
 
 log = logging.getLogger("hephaestus.worker")
 
@@ -71,10 +71,27 @@ def _execute(conn: sqlite3.Connection, job: jobs.Job, tier: str = "A") -> None:
             jobs.finish(conn, job.id, value, cache_hit=True)
             return
 
+    # Semantic cache: a near-copy of a document already done (see semcache.py).
+    probe = None
+    embedder = embed.get_embedder() if use_cache and task.reuse else None
+    if embedder is not None:
+        probe = semcache.probe(
+            embedder, job.task, task.version, job.params, model, job.input
+        )
+        if probe is not None and tier == engine.TIER_A:
+            reused = semcache.lookup(conn, probe, task.reuse, job.input)
+            if reused is not None:
+                jobs.finish(conn, job.id, reused, cache_hit=True)
+                return
+
     parked = job.result if tier == engine.TIER_B else None
     try:
-        with engine.use_tier(tier):
-            result = task.func(job.input, job.params)
+        token = tasks.current_conn.set(conn)
+        try:
+            with engine.use_tier(tier):
+                result = task.func(job.input, job.params)
+        finally:
+            tasks.current_conn.reset(token)
     except Exception as exc:  # a failing task must never stop the worker
         if parked is not None:  # the bigger model failed: keep the first answer
             note = f"escalation failed ({type(exc).__name__}); first answer kept"
@@ -84,6 +101,7 @@ def _execute(conn: sqlite3.Connection, job: jobs.Job, tier: str = "A") -> None:
         jobs.fail(conn, job.id, f"{type(exc).__name__}: {exc}")
         return
 
+    ok = False
     if task.model and task.check is not None:
         ok = bool(task.check(result))
         if not ok and tier == engine.TIER_A and engine.has_tier_b():
@@ -100,6 +118,8 @@ def _execute(conn: sqlite3.Connection, job: jobs.Job, tier: str = "A") -> None:
         return
     if use_cache:  # only finished, successful results are ever cached
         cache.put(conn, key, job.task, result, task.ttl_seconds)
+        if probe is not None and ok:  # and only checked ones go to the semantic cache
+            semcache.store(conn, probe, job.task, result, task.ttl_seconds)
 
 
 def _log(job: jobs.Job, conn: sqlite3.Connection, started: float, tag: str) -> None:
@@ -138,6 +158,9 @@ def _purge(conn: sqlite3.Connection, retention_days: float) -> None:
     removed = cache.purge_expired(conn)
     if removed:
         log.info("removed %d expired cache entries", removed)
+    gone = semcache.purge_expired(conn)
+    if gone:
+        log.info("removed %d expired semantic cache entries", gone)
     scrubbed = jobs.scrub_old(conn, retention_days)
     if scrubbed:
         log.info("blanked the text of %d job(s) older than %g days",

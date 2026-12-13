@@ -16,10 +16,22 @@ be kept in the cache.
 
 from __future__ import annotations
 
+import contextvars
+import sqlite3
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional
 
-from hephaestus import chunker, engine, extract, find, normalize, reader, redact
+from hephaestus import (
+    chunker,
+    embed,
+    engine,
+    entities,
+    extract,
+    find,
+    normalize,
+    reader,
+    redact,
+)
 
 TaskFunc = Callable[[str, Dict[str, Any]], Any]
 
@@ -35,6 +47,15 @@ class Task:
     model: bool = False  # True: the result depends on which model answers
     # result -> good enough? A failed check sends the job to the bigger model.
     check: Optional[Callable[[Any], bool]] = None
+    # (stored result, new text) -> result adapted to it, or None. Having one
+    # makes the task eligible for the semantic cache (see semcache.py).
+    reuse: Optional[Callable[[Any, str], Optional[Any]]] = None
+
+
+# The worker's database connection while a task runs (for tasks that need it).
+current_conn: "contextvars.ContextVar[Optional[sqlite3.Connection]]" = (
+    contextvars.ContextVar("hephaestus_conn", default=None)
+)
 
 
 _REGISTRY: Dict[str, Task] = {}
@@ -46,6 +67,7 @@ def register(
     ttl_days: float = DEFAULT_TTL_DAYS,
     model: bool = False,
     check: Optional[Callable[[Any], bool]] = None,
+    reuse: Optional[Callable[[Any, str], Optional[Any]]] = None,
 ) -> Callable[[TaskFunc], TaskFunc]:
     """Decorator: make a function available as the task `name`."""
     if version < 1:
@@ -56,7 +78,9 @@ def register(
     def decorate(func: TaskFunc) -> TaskFunc:
         if name in _REGISTRY:
             raise ValueError(f"task already registered: {name}")
-        _REGISTRY[name] = Task(name, func, version, ttl_days * 86400, model, check)
+        _REGISTRY[name] = Task(
+            name, func, version, ttl_days * 86400, model, check, reuse
+        )
         return func
 
     return decorate
@@ -184,7 +208,8 @@ def prompt_task(text: str, params: Dict[str, Any]) -> Any:
     }
 
 
-@register("extract", version=1, model=True, check=extract.result_ok)
+@register("extract", version=1, model=True, check=extract.result_ok,
+          reuse=extract.reuse_result)
 def extract_task(text: str, params: Dict[str, Any]) -> Any:
     """Pull named fields out of a document and verify each one.
 
@@ -204,7 +229,8 @@ def extract_task(text: str, params: Dict[str, Any]) -> Any:
     )
 
 
-@register("classify", version=1, model=True, check=reader.classify_ok)
+@register("classify", version=1, model=True, check=reader.classify_ok,
+          reuse=reader.classify_reuse)
 def classify_task(text: str, params: Dict[str, Any]) -> Any:
     """Choose one label for a document. params: labels (list or {name: help}).
 
@@ -273,3 +299,25 @@ def compare_task(text: str, params: Dict[str, Any]) -> Any:
         explain=bool(params.get("explain", False)),
         day_first=params.get("day_first", True),
     )
+
+
+@register("entity_match", ttl_days=0)
+def entity_match_task(text: str, params: Dict[str, Any]) -> Any:
+    """Is this name one we already know? The input is the name.
+
+    params: kind ("company"), top (5), register (False). With register=True the
+    name is added to the registry when nothing matches ("new"). Returns
+    {"kind", "key", "decision": match|possible|new, "candidates",
+    "registered_id"}. Never merges anything. See entities.py.
+    """
+    conn = current_conn.get()
+    if conn is None:
+        raise RuntimeError("entity_match must run inside the worker")
+    kind = entities.check_kind(params.get("kind", "company"))
+    top = reader.int_param(params, "top", 5, 1, 20)
+    embedder = embed.get_embedder()
+    result = entities.match(conn, kind, text, embedder, top)
+    result["registered_id"] = None
+    if params.get("register") and result["decision"] == "new":
+        result["registered_id"] = entities.register(conn, kind, text, embedder)
+    return result

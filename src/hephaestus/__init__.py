@@ -3,5 +3,5 @@
 from hephaestus.client import Client
 from hephaestus.jobs import Job
 
-__version__ = "0.9.0"
+__version__ = "0.10.0"
 __all__ = ["Client", "Job", "__version__"]

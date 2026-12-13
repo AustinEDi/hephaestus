@@ -2,7 +2,8 @@
 
 Every other part of Hephaestus builds on this module. It knows nothing about
 models or tasks, only about jobs and their status. All tables of the database
-(jobs and the result cache) are created here, in `connect`.
+(jobs, the result cache, the semantic cache, the entity registry) are created
+here, in `connect`.
 
 Status flow:  queued -> running -> done | failed
               queued -> running -> escalate -> running -> done | failed
@@ -35,7 +36,7 @@ ESCALATE = "escalate"  # small model failed its checks; waits for the big one
 # many times, so a job that crashes the worker cannot loop forever.
 MAX_ATTEMPTS = 3
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 # Finished jobs keep their text this long; see scrub_old.
 DEFAULT_RETENTION_DAYS = 90
@@ -71,6 +72,30 @@ CREATE TABLE IF NOT EXISTS cache (
     hits       INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS cache_expires ON cache (expires_at);
+
+CREATE TABLE IF NOT EXISTS semcache (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    task       TEXT    NOT NULL,
+    scope      TEXT    NOT NULL,
+    numsig     TEXT    NOT NULL,
+    chars      INTEGER NOT NULL,
+    vec        BLOB    NOT NULL,
+    result     TEXT    NOT NULL,
+    created_at REAL    NOT NULL,
+    expires_at REAL    NOT NULL,
+    hits       INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS semcache_lookup ON semcache (scope, numsig);
+
+CREATE TABLE IF NOT EXISTS entities (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind       TEXT    NOT NULL,
+    name       TEXT    NOT NULL,
+    key        TEXT    NOT NULL,
+    vec        BLOB,
+    created_at REAL    NOT NULL,
+    UNIQUE (kind, key)
+);
 """
 
 # Pick the next job: the program served longest ago first (never served = 0),

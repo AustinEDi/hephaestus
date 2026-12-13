@@ -25,6 +25,7 @@ not contain, because anything not found in the text is thrown away.
 
 from __future__ import annotations
 
+import copy
 import json
 import re
 from dataclasses import dataclass
@@ -284,3 +285,21 @@ def result_ok(result: Dict[str, Any]) -> bool:
     if not result["complete"]:
         return False
     return all(e["reason"] in (None, "not found") for e in result["fields"].values())
+
+
+def reuse_result(cached: Dict[str, Any], text: str) -> Optional[Dict[str, Any]]:
+    """Adapt a stored result to a near-copy of its document, or None.
+
+    Every accepted value must be found in the new text; positions are updated.
+    If any is missing the result is not reused and the model runs again.
+    """
+    out = copy.deepcopy(cached)
+    for entry in out["fields"].values():
+        if not entry["ok"]:
+            continue
+        span = literal_span(text, entry["text"])
+        if span is None:
+            return None
+        entry["text"] = text[span[0]:span[1]]
+        entry["start"], entry["end"] = span
+    return out

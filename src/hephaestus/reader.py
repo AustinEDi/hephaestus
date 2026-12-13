@@ -169,6 +169,20 @@ def classify(text: str, labels: Dict[str, str],
     return {**base, "label": label, "confident": True, "evidence": evidence}
 
 
+def classify_reuse(cached: Dict[str, Any], text: str) -> Optional[Dict[str, Any]]:
+    """Adapt a stored classification to a near-copy: the quote must be there."""
+    evidence = cached.get("evidence")
+    if not cached.get("confident") or not evidence:
+        return None
+    span = extract.literal_span(text, evidence["text"])
+    if span is None:
+        return None
+    out = dict(cached)
+    out["evidence"] = {"text": text[span[0]:span[1]], "start": span[0],
+                       "end": span[1]}
+    return out
+
+
 def classify_ok(result: Dict[str, Any]) -> bool:
     return bool(result["confident"])
 
