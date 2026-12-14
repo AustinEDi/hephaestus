@@ -31,6 +31,7 @@ from hephaestus import (
     normalize,
     reader,
     redact,
+    tables,
 )
 
 TaskFunc = Callable[[str, Dict[str, Any]], Any]
@@ -182,6 +183,18 @@ def find_task(text: str, params: Dict[str, Any]) -> Any:
         ],
         "counts": counts,
     }
+
+
+@register("table", ttl_days=0)
+def table_task(text: str, params: Dict[str, Any]) -> Any:
+    """Find tables and check their arithmetic (no model). params: min_rows (2).
+
+    Returns {"tables": [{"start", "end", "header", "columns", "rows",
+    "summary", "totals", "problems", "ok"}], "count", "problems"}. Rows and
+    tables carry character offsets into the input.
+    """
+    min_rows = reader.int_param(params, "min_rows", 2, 1, 50)
+    return tables.table_result(text, min_rows)
 
 
 @register("prompt", ttl_days=0)

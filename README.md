@@ -1,10 +1,14 @@
 # Hephaestus
 
-A local LLM job service for small devices (built for a phone in Termux). Other
-programs submit text jobs to a queue; one worker runs them one at a time.
-Nothing talks to a model yet. So far: the queue, the client library, the
-worker, the exact result cache, and two real tasks that need no model
-(`normalize` and `redact`).
+A local LLM job service for small devices (built for a phone in Termux, runs
+on Linux and Windows too). Other programs submit text jobs to a queue; one
+worker runs them one at a time, using small local models for reading and plain
+scripts for checking.
+
+**Guides:** [User guide](docs/USER_GUIDE.md) |
+[Setup on Termux](docs/SETUP_TERMUX.md) |
+[Setup on Linux](docs/SETUP_LINUX.md) |
+[Setup on Windows](docs/SETUP_WINDOWS.md)
 
 ## Install
 
@@ -29,7 +33,7 @@ start (at most 3 attempts, then it is marked failed).
         job = hep.wait(job_id, timeout=60)
         print(job.status, job.result)   # done {'words': 3, 'chars': 13}
 
-Tasks so far: `echo` and `count_words` (dummies), `normalize` and `redact`.
+Tasks: see the user guide for the full list and parameters.
 
 ## normalize and redact (no model)
 
@@ -312,6 +316,8 @@ Queued and running jobs are never touched.
     src/hephaestus/entities.py entity registry and matcher
     src/hephaestus/chat.py     job-log chat (hephaestus-chat)
     src/hephaestus/setup.py    machine profiles, presets, launch scripts
+    src/hephaestus/tables.py   table finder with arithmetic checks
+    docs/                      user guide and setup guides
     tests/                     pytest
 
 ## Build steps
@@ -326,4 +332,5 @@ Queued and running jobs are never touched.
 8. `classify`, `summarize`, `ask_document`, `compare` (done)
 9. Two-tier routing and escalation (done)
 10. Semantic cache, entity matcher, job-log chat (done)
-11. Laptop profile (this step)
+11. Laptop profile (done)
+12. Table extractor, user guide and setup guides (this step)
