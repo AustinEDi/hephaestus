@@ -108,7 +108,8 @@ def _check_rows(items: List[Dict[str, Any]],
                 problems.append({
                     "kind": "row_arithmetic", "start": row["start"],
                     "end": row["end"],
-                    "detail": f"{qty} x {price} is {qty * price}, "
+                    "detail": f"{qty} x {price} is "
+                              f"{(qty * price).quantize(TOLERANCE)}, "
                               f"row says {amount}"})
                 row["arithmetic_ok"] = False
             else:

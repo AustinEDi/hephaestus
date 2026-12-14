@@ -106,3 +106,9 @@ def test_table_task_through_the_worker(db_path):
         worker.run(db_path, stop_when_idle=True)
         assert c.get(broken).status == "failed"
         assert "whole number" in c.get(broken).error
+
+
+def test_problem_text_uses_two_decimals():
+    t = one(INVOICE.replace("R2 900,00", "R2 950,00"))
+    row = [p for p in t["problems"] if p["kind"] == "row_arithmetic"][0]
+    assert "is 2900.00," in row["detail"]
