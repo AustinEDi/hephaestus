@@ -245,6 +245,29 @@ It never merges anything: `register: true` only adds the name when it is new.
 job numbers; an answer with no supporting line is marked unverified. It needs
 the worker running. `hephaestus-chat -c "stats"` runs one command and exits.
 
+## Laptop profile (step 11)
+
+`hephaestus-setup` looks at the RAM and the cores this process may really use,
+then writes `models.ini`, a settings file and start scripts into
+`~/.hephaestus/` (never overwrites without `--force`, never starts anything):
+
+    hephaestus-setup --dry-run                 # see what it would write
+    hephaestus-setup                           # profile chosen from RAM
+    hephaestus-setup --profile laptop --models-dir ~/models
+
+| profile | small | big | context | wants RAM |
+|---|---|---|---|---|
+| phone | Qwen3.5-0.8B | Qwen3.5-2B | 2048 | about 3 GB |
+| laptop-light | Qwen3.5-2B | Qwen3.5-4B | 4096 | about 6 GB |
+| laptop | Qwen3.5-4B | Qwen3.5-9B | 4096 | about 10 GB |
+
+Without `--models-dir` the preset uses `hf-repo`, so llama-server downloads the
+models on first use. Then run `start-server` in one window, `start-worker` in
+another, and `hephaestus-check`. On Windows install llama.cpp with
+`winget install llama.cpp`; the scripts are `.bat` files. Moving between
+machines: copy the database file; the cache keys include the model names, so
+results from other models are never reused.
+
 ## Retention
 
 Finished jobs (done or failed) older than 90 days have their `input` and
@@ -288,6 +311,7 @@ Queued and running jobs are never touched.
     src/hephaestus/semcache.py near-duplicate result reuse, with safety gates
     src/hephaestus/entities.py entity registry and matcher
     src/hephaestus/chat.py     job-log chat (hephaestus-chat)
+    src/hephaestus/setup.py    machine profiles, presets, launch scripts
     tests/                     pytest
 
 ## Build steps
@@ -301,5 +325,5 @@ Queued and running jobs are never touched.
 7. `extract` with verifier and grounding check (done)
 8. `classify`, `summarize`, `ask_document`, `compare` (done)
 9. Two-tier routing and escalation (done)
-10. Semantic cache, entity matcher, job-log chat (this step)
-11. Laptop profile
+10. Semantic cache, entity matcher, job-log chat (done)
+11. Laptop profile (this step)
